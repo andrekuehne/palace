@@ -161,6 +161,12 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
 
 #### Bug Fixes
 
+  - Fixed the geometric multigrid preconditioner with a Floquet wave vector up to √2 times
+    the wavenumber, which converged slowly at oblique incidence and often not at all beyond
+    45°: the auxiliary space operators of its smoothers included the Floquet mass term,
+    which the curl of the field cancels for gradients. An empty cell at order 3 and 60°
+    takes 13 iterations, and did not converge in 200 before. Models with a
+    frequency-dependent permittivity do not benefit yet.
   - Fixed the exact wave port mode solves in the online sweep of adaptive driven
     simulations with circuit synthesis (`"AdaptiveCircuitSynthesis"`), which used the
     tolerances of the synthesis, 1e-11 for the eigenvalue solve and 1e-12 for its linear
