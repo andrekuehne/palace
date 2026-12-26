@@ -330,6 +330,12 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     none of their unknowns, which can happen with `"Order": 1`
     ([#1317](https://github.com/awslabs/palace/issues/1317)).
     [PR 1382](https://github.com/awslabs/palace/pull/1382).
+  - Fixed the S-parameters and voltages of wave and lumped ports in uniform driven sweeps
+    with a Floquet wave vector (`"FloquetWaveVector"`). The ports were applied to the
+    solution, which is the periodic part of the field, without the phase of the wave vector,
+    so that power was lost and phases were wrong. Adaptive sweeps, eigenmode simulations,
+    and ports which touch periodic boundaries do not include the phase, nor do wave ports
+    which touch second-order absorbing boundaries.
 
 #### Documentation
 
