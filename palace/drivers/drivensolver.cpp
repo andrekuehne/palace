@@ -200,6 +200,12 @@ ErrorIndicator DrivenSolver::SweepUniform(SpaceOperator &space_op) const
   linalg::SolutionHistory<ComplexOperator> E_prev(
       (iodata.solver.linear.initial_guess && capacity > 1) ? capacity : 0, E.Size());
 
+  // Operators of the previous solve, at the frequency omega_A. They do not depend on the
+  // excitation, so all excitations of a sweep with a single frequency share them and the
+  // setup of the linear solver. A refers to P and A2, so both must outlive it.
+  std::unique_ptr<ComplexOperator> P, A2, A;
+  double omega_A = 0.0;
+
   for (const auto &[excitation_idx, excitation_spec] : port_excitations)
   {
     if (++excitation_counter < excitation_restart_counter)
@@ -225,25 +231,31 @@ ErrorIndicator DrivenSolver::SweepUniform(SpaceOperator &space_op) const
     for (std::size_t omega_i = omega_start; omega_i < omega_sample.size(); omega_i++)
     {
       auto omega = omega_sample[omega_i];
-      // Assemble frequency dependent matrices and initialize operators in linear
-      // solver. A refers to P and A2, so both must outlive it.
-      auto P = space_op.GetPreconditionerMatrix<ComplexOperator>(
-          1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i, omega);
-      std::unique_ptr<ComplexOperator> A2;
-      auto A = space_op.GetSystemOperator(omega, *P);
-      if (!A)
+      // Assemble the frequency dependent matrices and set up the linear solver, unless the
+      // previous solve was at the same frequency. Release the previous ones first.
+      if (!A || omega != omega_A)
       {
-        if (!K)
+        A.reset();
+        A2.reset();
+        P.reset();
+        P = space_op.GetPreconditionerMatrix<ComplexOperator>(1.0 + 0.0i, 1i * omega,
+                                                              -omega * omega + 0.0i, omega);
+        A = space_op.GetSystemOperator(omega, *P);
+        if (!A)
         {
-          K = space_op.GetStiffnessMatrix<ComplexOperator>(Operator::DIAG_ONE);
-          C = space_op.GetDampingMatrix<ComplexOperator>(Operator::DIAG_ZERO);
-          M = space_op.GetMassMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+          if (!K)
+          {
+            K = space_op.GetStiffnessMatrix<ComplexOperator>(Operator::DIAG_ONE);
+            C = space_op.GetDampingMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+            M = space_op.GetMassMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+          }
+          A2 = space_op.GetExtraSystemOperator(omega, Operator::DIAG_ZERO);
+          A = space_op.GetSystemMatrix(1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i,
+                                       K.get(), C.get(), M.get(), A2.get());
         }
-        A2 = space_op.GetExtraSystemOperator(omega, Operator::DIAG_ZERO);
-        A = space_op.GetSystemMatrix(1.0 + 0.0i, 1i * omega, -omega * omega + 0.0i, K.get(),
-                                     C.get(), M.get(), A2.get());
+        ksp->SetOperators(*A, *P);
+        omega_A = omega;
       }
-      ksp->SetOperators(*A, *P);
 
       Mpi::Print(
           "\nIt {:d}/{:d}: ω/2π = {:.3e} GHz (total elapsed time = {:.2e} s{})\n",
