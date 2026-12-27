@@ -1172,6 +1172,10 @@ and Raviart-Thomas elements, respectively. Each projection is orthogonal in the 
 ``L^2`` inner product of the norm it is measured in (``\mu_r`` for ``\bm{R}_{ND}``,
 ``\varepsilon_r^{-1}`` for ``\bm{R}_{RT}``), so the recovered field minimizes the estimate.
 
+By default, the error is also estimated without AMR. When the estimate is not needed,
+[`config["Solver"]["Linear"]["Estimator"]`](config/reference.md#config-solver-linear) set to
+`false` saves its time and memory.
+
 ## Far-field extraction
 
 This feature is based upon Stratton-Chu's transformations [6] in the limit of ``kr \gg 1``

@@ -76,6 +76,10 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     `FloquetPort`, `SurfaceCurrent`, `FluxLoop`, and `Terminal` entries share one pool of
     indices, with the custom keyword `"x-palace-index-pool"`, for tools which write
     configuration files. [PR 1370](https://github.com/awslabs/palace/pull/1370).
+  - Added `config["Solver"]["Linear"]["Estimator"]`. With `false`, simulations without
+    adaptive mesh refinement skip the error estimate, which saves its time and memory:
+    `error-indicators.csv` and the `Indicator` field are then not written, and all other
+    results are unchanged. With the default, `true`, nothing changes. SchemaVer 7-1-0
 
 #### Interface Changes
 

@@ -2655,6 +2655,7 @@ void PostOperator<solver_t>::ConfigureReducedPostprocessing(const RomOperator &r
   // frequency are the reduced solution applied to the voltages of the basis vectors.
   const auto &lumped_port_op = fem_op->GetLumpedPortOp();
   reduced_port_V.resize(lumped_port_op.Size(), n);
+  E->Imag() = 0.0;
   for (std::size_t j = 0; j < n && lumped_port_op.Size() > 0; j++)
   {
     E->Real().SetFromTrueDofs(basis[j]);

@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <numbers>
+#include <optional>
 #include <vector>
 #include <mfem.hpp>
 #include "drivers/fluxerrorestimator.hpp"
@@ -849,7 +850,11 @@ EigenSolver::Solve(const std::vector<std::unique_ptr<Mesh>> &mesh) const
   eigen->SetLinearSolver(*ksp);
 
   // Initialize structures for storing and reducing the results of error estimation.
-  const FluxErrorEstimator<ComplexVector> estimator(space_op, iodata);
+  std::optional<FluxErrorEstimator<ComplexVector>> estimator;
+  if (iodata.solver.linear.estimator)
+  {
+    estimator.emplace(space_op, iodata);
+  }
   ErrorIndicator indicator;
 
   // Eigenvalue problem solve.
@@ -904,7 +909,9 @@ EigenSolver::Solve(const std::vector<std::unique_ptr<Mesh>> &mesh) const
   SaveMetadata(*ksp);
 
   // Calculate and record the error indicators, and postprocess the results.
-  Mpi::Print("\nComputing solution error estimates and performing postprocessing\n");
+  Mpi::Print("\n{} postprocessing\n",
+             estimator ? "Computing solution error estimates and performing"
+                       : "Performing");
   const int num_requested = iodata.solver.eigenmode.n;
   const int num_report = num_conv;
   MFEM_VERIFY(num_report > 0, "Eigenmode solve only found 0 converged modes when "
@@ -1163,10 +1170,10 @@ EigenSolver::Solve(const std::vector<std::unique_ptr<Mesh>> &mesh) const
     {
       longitudinal.push_back(i + 1);
     }
-    if (i < num_requested)
+    if (estimator && i < num_requested)
     {
       // Frequency-dependent materials use Re{ω} of the eigenvalue, as in postprocessing.
-      estimator.AddErrorIndicator(E, B, total_domain_energy, omega.real(), indicator);
+      estimator->AddErrorIndicator(E, B, total_domain_energy, omega.real(), indicator);
     }
   }
   if (!longitudinal.empty())

@@ -1145,6 +1145,11 @@ void IoData::CheckConfiguration()
   MFEM_VERIFY(solver.linear.mg_cycle == MultigridCycle::SYMMETRIC || gmres,
               "One-sided multigrid V-cycles (\"MGCycleType\") require the GMRES or FGMRES "
               "Krylov solver (\"KSPType\")!");
+  MFEM_VERIFY(
+      solver.linear.estimator || model.refinement.max_it == 0,
+      "config[\"Solver\"][\"Linear\"][\"Estimator\"] = false is not supported with "
+      "adaptive mesh refinement (config[\"Model\"][\"Refinement\"][\"MaxIts\"] > 0), "
+      "which needs the error estimate!");
   if (solver.linear.mg_smooth_order < 0)
   {
     solver.linear.mg_smooth_order = std::max(2 * solver.order, 4);

@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "urn:palace:schema:7-0-0",
+  "$id": "urn:palace:schema:7-1-0",
   "title": "Configuration File Schema",
   "description": "Palace configuration file schema for 3D electromagnetic simulations.",
   "type": "object",
@@ -3969,6 +3969,11 @@
           "description": "Maximum number of iterations for divergence-free cleaning. Ignored under the same conditions as `\"DivFreeTol\"`.",
           "minimum": 0,
           "default": 1000
+        },
+        "Estimator": {
+          "type": "boolean",
+          "description": "When `false`, skips the error estimate: `error-indicators.csv` and the `Indicator` field are not written. All other results are unchanged. Not supported with adaptive mesh refinement ([`/Model/Refinement/MaxIts`](@ref config-model-refinement-maxits) > 0), which needs the estimate.",
+          "default": true
         },
         "EstimatorTol": {
           "type": "number",

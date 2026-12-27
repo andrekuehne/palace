@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -457,6 +458,10 @@ IoData LoadCaseIoData(nlohmann::json config, const RegressionOptions &opts)
   {
     solver["Eigenmode"]["Type"] = eigen_solver;
   }
+  if (opts.skip_estimator)
+  {
+    solver["Linear"]["Estimator"] = false;
+  }
   return IoData(std::move(config), /*print=*/false);
 }
 
@@ -543,7 +548,9 @@ void RunRegressionCase(std::string_view case_dir, std::string_view config_json,
     }
   }
 
-  ScopedExampleStage stage(input_path, run_root, postpro_subdir, comm);
+  const std::string stage_label =
+      std::string{postpro_subdir} + (opts.skip_estimator ? "_skip_estimator" : "");
+  ScopedExampleStage stage(input_path, run_root, stage_label, comm);
   if (g_regression_run_dir_override.empty())
   {
     g_case_stages.push_back(stage.path());
@@ -571,7 +578,16 @@ void RunRegressionCase(std::string_view case_dir, std::string_view config_json,
   {
     const std::set<std::string> skip_dirs{"paraview", "gridfunction"};
     FileListing got = ListRegressionFiles(postpro_path, skip_dirs);
-    const FileListing want = ListRegressionFiles(ref_postpro, skip_dirs);
+    FileListing want = ListRegressionFiles(ref_postpro, skip_dirs);
+    if (effective_opts.skip_estimator)
+    {
+      want.csv_files.erase("error-indicators.csv");
+      // The timers of the error estimator are "Construction" and "Estimation".
+      std::ifstream metadata(postpro_path / "palace.json");
+      const auto counts = nlohmann::json::parse(metadata).at("ElapsedTime").at("Counts");
+      CHECK(counts.at("Construction") == 0);
+      CHECK(counts.at("Estimation") == 0);
+    }
 
     // Drop intentionally-unstored outputs (large files no check consumes) from the live
     // listing so their absence in the reference tree is not flagged as a missing file,

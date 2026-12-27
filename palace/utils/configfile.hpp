@@ -1567,6 +1567,9 @@ public:
   // Maximum number of iterations for solving linear systems in divergence-free projector.
   int divfree_max_it = 1000;
 
+  // Compute the error estimate (needed for adaptive mesh refinement).
+  bool estimator = true;
+
   // Relative tolerance for solving linear systems in the error estimator.
   double estimator_tol = 1.0e-6;
 
