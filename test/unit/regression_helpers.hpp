@@ -78,6 +78,9 @@ struct RegressionOptions
   // Expected volumetric-output directories.
   bool paraview_fields = true;
   bool gridfunction_fields = false;
+  // Run the case with "Estimator": false, in a stage of its own. The error estimator must
+  // then not be constructed, and error-indicators.csv must not be written.
+  bool skip_estimator = false;
   SolverOverridePolicy linear_solver_policy = SolverOverridePolicy::UseGlobalOverride;
   SolverOverridePolicy eigen_solver_policy = SolverOverridePolicy::UseGlobalOverride;
   // Custom per-file checks keyed by relative path under postpro/ (e.g.

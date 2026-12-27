@@ -2210,6 +2210,7 @@ LinearSolverData::LinearSolverData(const json &linear)
   // Other linear solver options.
   divfree_tol = linear.value("DivFreeTol", divfree_tol);
   divfree_max_it = linear.value("DivFreeMaxIts", divfree_max_it);
+  estimator = linear.value("Estimator", estimator);
   estimator_tol = linear.value("EstimatorTol", estimator_tol);
   estimator_max_it = linear.value("EstimatorMaxIts", estimator_max_it);
   estimator_mg = linear.value("EstimatorMG", estimator_mg);

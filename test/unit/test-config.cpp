@@ -1966,6 +1966,28 @@ TEST_CASE("Config Magnetostatic InactivePorts", "[config][Serial]")
   }
 }
 
+TEST_CASE("Config Linear error estimator", "[config][Serial]")
+{
+  using Catch::Matchers::ContainsSubstring;
+  auto Resolve = [](json linear, int max_its)
+  {
+    json config = {{"Problem", {{"Type", "Electrostatic"}, {"Output", "test_output"}}},
+                   {"Model", {{"Mesh", "test.msh"}, {"Refinement", {{"MaxIts", max_its}}}}},
+                   {"Domains", {{"Materials", {{{"Attributes", {1}}}}}}},
+                   {"Boundaries", json::object()},
+                   {"Solver", {{"Linear", linear}}}};
+    IoData iodata(config, false);
+    const auto resolved = IoData::ConcretizeDefaults(iodata, config);
+    return resolved.at("Solver").at("Linear").at("Estimator").get<bool>();
+  };
+  CHECK(Resolve(json::object(), 0));
+  CHECK(Resolve(json::object(), 1));
+  CHECK_FALSE(Resolve({{"Estimator", false}}, 0));
+
+  // Adaptive mesh refinement needs the error estimate.
+  CHECK_THROWS_WITH(Resolve({{"Estimator", false}}, 1), ContainsSubstring("\"Estimator\""));
+}
+
 TEST_CASE("Config Magnetostatic auxiliary smoother", "[config][Serial]")
 {
   using Catch::Matchers::ContainsSubstring;

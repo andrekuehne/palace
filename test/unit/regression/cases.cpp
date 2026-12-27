@@ -29,6 +29,7 @@
 #include <Eigen/Dense>
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "driver.hpp"
 #include "fixtures.hpp"
@@ -5956,4 +5957,40 @@ TEST_CASE("superconducting_line_mode_surface", "[Serial][Parallel][GPU][Regressi
   palace::test::RunRegressionCase("superconducting_line",
                                   "superconducting_line_mode_surface.json", "mode_surface",
                                   opts);
+}
+
+// ===========================================================================
+// Runs without the error estimate.
+// ===========================================================================
+
+// "Estimator": false skips the error estimate and changes no other output: a small case of
+// each problem type, for driven simulations of both sweeps and of a plane wave, against the
+// reference data of its run with the estimate.
+TEST_CASE("skip_estimator", "[Serial][Parallel][GPU][Regression]")
+{
+  struct Case
+  {
+    std::string dir, config, postpro;
+    double rtol, atol;
+    bool paraview_fields, skip_rowcount = false;
+  };
+  const auto c = GENERATE(
+      Case{"cavity2d", "cavity2d_electrostatic", "electrostatic", 1.0e-4, 1.0e-10, true},
+      Case{"cavity2d", "cavity2d_magnetostatic", "magnetostatic", 1.0e-4, 1.0e-10, true},
+      Case{"cavity2d", "cavity2d_transient", "transient", 1.0e-4, 1.0e-10, true},
+      Case{"cylinder", "cavity_drude", "cavity_drude", 1.0e-4, 1.0e-16, false, true},
+      Case{"rectangular_guide", "boundarymode_tilted", "tilted", 1.0e-6, 1.0e-16, false},
+      Case{"cavity2d", "cavity2d_driven", "driven", 2.0e-2, 1.0e-8, true},
+      Case{"rcs_coated_sphere", "rcs_sweep", "rcs_sweep", 2.0e-2, 1.0e-10, false},
+      Case{"cylinder", "driven_wave_absorbing_adaptive", "driven_wave_absorbing_adaptive",
+           1.0e-5, 1.0e-16, false});
+  palace::test::RegressionOptions opts;
+  opts.rtol = c.rtol;
+  opts.atol = c.atol;
+  opts.excluded_columns = eigen_excluded;
+  opts.skip_rowcount = c.skip_rowcount;
+  opts.paraview_fields = c.paraview_fields;
+  opts.skip_estimator = true;
+  opts.linear_solver_policy = force_default_solver;
+  palace::test::RunRegressionCase(c.dir, c.config + ".json", c.postpro, opts);
 }

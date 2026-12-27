@@ -104,6 +104,7 @@ void ConcretizeLinear(const config::LinearSolverData &linear, json &j_linear)
                 {"AMSAgglomerationTarget", linear.ams_agglomeration_target},
                 {"DivFreeTol", linear.divfree_tol},
                 {"DivFreeMaxIts", linear.divfree_max_it},
+                {"Estimator", linear.estimator},
                 {"EstimatorTol", linear.estimator_tol},
                 {"EstimatorMaxIts", linear.estimator_max_it},
                 {"EstimatorMG", linear.estimator_mg},

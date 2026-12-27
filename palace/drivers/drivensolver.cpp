@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <iostream>
 #include <numbers>
+#include <optional>
 #include <Eigen/Dense>
 #include <fmt/core.h>
 #include <fmt/ranges.h>
@@ -129,7 +130,11 @@ ErrorIndicator DrivenSolver::SweepUniform(SpaceOperator &space_op) const
   B = 0.0;
 
   // Initialize structures for storing and reducing the results of error estimation.
-  const FluxErrorEstimator<ComplexVector> estimator(space_op, iodata);
+  std::optional<FluxErrorEstimator<ComplexVector>> estimator;
+  if (iodata.solver.linear.estimator)
+  {
+    estimator.emplace(space_op, iodata);
+  }
   ErrorIndicator indicator;
 
   // If using Floquet BCs, a correction term (kp x E) needs to be added to the B field.
@@ -315,10 +320,13 @@ ErrorIndicator DrivenSolver::SweepUniform(SpaceOperator &space_op) const
         CurlE(E_s, B_s, omega);
         post_op.MeasureAndPrintAll(excitation_idx, int(omega_i), E_t, B_t, omega, &E_s,
                                    &B_s);
-        Mpi::Print(" Updating solution error estimates\n");
-        estimator.AddErrorIndicator(E_t, B_t, E_s, B_s,
-                                    plane_wave_op.GetSource(*pw_idx).attr_marker, omega,
-                                    indicator);
+        if (estimator)
+        {
+          Mpi::Print(" Updating solution error estimates\n");
+          estimator->AddErrorIndicator(E_t, B_t, E_s, B_s,
+                                       plane_wave_op.GetSource(*pw_idx).attr_marker, omega,
+                                       indicator);
+        }
         continue;
       }
       CurlE(E, B, omega);
@@ -326,8 +334,11 @@ ErrorIndicator DrivenSolver::SweepUniform(SpaceOperator &space_op) const
           post_op.MeasureAndPrintAll(excitation_idx, int(omega_i), E, B, omega);
 
       // Calculate and record the error indicators.
-      Mpi::Print(" Updating solution error estimates\n");
-      estimator.AddErrorIndicator(E, B, total_domain_energy, omega, indicator);
+      if (estimator)
+      {
+        Mpi::Print(" Updating solution error estimates\n");
+        estimator->AddErrorIndicator(E, B, total_domain_energy, omega, indicator);
+      }
     }
 
     // Final postprocessing & printing. After the last excitation, the solver totals were
@@ -369,7 +380,11 @@ ErrorIndicator DrivenSolver::SweepAdaptive(SpaceOperator &space_op) const
   B = 0.0;
 
   // Initialize structures for storing and reducing the results of error estimation.
-  const FluxErrorEstimator<ComplexVector> estimator(space_op, iodata);
+  std::optional<FluxErrorEstimator<ComplexVector>> estimator;
+  if (iodata.solver.linear.estimator)
+  {
+    estimator.emplace(space_op, iodata);
+  }
   ErrorIndicator indicator;
 
   // If using Floquet BCs, a correction term (kp x E) needs to be added to the B field.
@@ -493,6 +508,12 @@ ErrorIndicator DrivenSolver::SweepAdaptive(SpaceOperator &space_op) const
     num_unreproduced += !update.reproduced;
     prom_op.UpdateMRI(excitation_idx, omega, update.c);
 
+    // The fields and energies below are only needed for the error indicator.
+    if (!estimator)
+    {
+      return update.error;
+    }
+
     // Compute B = -1/(iω) ∇ x E on the true dofs, and set the internal GridFunctions in
     // PostOperator for energy postprocessing and error estimation. With a plane wave, the
     // error indicator is that of the total and scattered fields (see SweepUniform).
@@ -503,9 +524,9 @@ ErrorIndicator DrivenSolver::SweepAdaptive(SpaceOperator &space_op) const
                                               E_s);
       CurlE(E_t, B_t, omega);
       CurlE(E_s, B_s, omega);
-      estimator.AddErrorIndicator(E_t, B_t, E_s, B_s,
-                                  plane_wave_op.GetSource(*pw_idx).attr_marker, omega,
-                                  indicator);
+      estimator->AddErrorIndicator(E_t, B_t, E_s, B_s,
+                                   plane_wave_op.GetSource(*pw_idx).attr_marker, omega,
+                                   indicator);
       return update.error;
     }
     CurlE(E, B, omega);
@@ -513,7 +534,7 @@ ErrorIndicator DrivenSolver::SweepAdaptive(SpaceOperator &space_op) const
     // Measure domain energies for the error indicator only. Don't exchange face_nbr_data,
     // unless printing paraview fields.
     auto total_domain_energy = post_op.MeasureDomainFieldEnergyOnly(E, B, omega);
-    estimator.AddErrorIndicator(E, B, total_domain_energy, omega, indicator);
+    estimator->AddErrorIndicator(E, B, total_domain_energy, omega, indicator);
     return update.error;
   };
 
