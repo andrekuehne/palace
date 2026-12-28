@@ -15,10 +15,16 @@
 #include "fem/mesh.hpp"
 #include "linalg/errorestimator.hpp"
 #include "linalg/vector.hpp"
+#include "models/boundarymodeoperator.hpp"
+#include "models/laplaceoperator.hpp"
 #include "models/materialoperator.hpp"
+#include "models/spaceoperator.hpp"
+#include "test-helpers.hpp"
 #include "utils/communication.hpp"
 #include "utils/configfile.hpp"
 #include "utils/dorfler.hpp"
+#include "utils/iodata.hpp"
+#include "utils/units.hpp"
 
 namespace palace
 {
@@ -572,6 +578,54 @@ TEST_CASE("Flux error estimator on threads without elements",
   estimator.AddErrorIndicator(b, 1.0, indicator);
   CHECK(indicator.Local().Size() == mesh.GetNE());
   CHECK(indicator.Max(comm) < 1.0e-10);
+}
+
+// Without the error estimator, the operators do not construct the RT spaces which only the
+// flux recovery uses. SpaceOperator keeps the finest one, for the magnetic flux density.
+TEST_CASE("Finite element spaces of the error estimator",
+          "[errorestimator][Serial][Parallel]")
+{
+  const bool use_estimator = GENERATE(true, false);
+  CAPTURE(use_estimator);
+  const auto comm = Mpi::World();
+  test::IntegrationSettingsGuard settings_guard;
+  IoData iodata(Units(1.0, 1.0));
+  iodata.solver.order = 2;
+  iodata.solver.linear.estimator = use_estimator;
+  iodata.solver.linear.estimator_mg = true;
+  iodata.solver.linear.mg_max_levels = 2;
+  iodata.solver.boundary_mode.freq = 2.0;
+  iodata.solver.boundary_mode.n = 1;
+  iodata.domains.materials.emplace_back().attributes = {1};
+  iodata.boundaries.pec.attributes = {1};
+
+  auto MakeMesh = [&](mfem::Mesh &&smesh)
+  {
+    std::vector<std::unique_ptr<Mesh>> mesh;
+    mesh.push_back(std::make_unique<Mesh>(std::make_unique<mfem::ParMesh>(comm, smesh)));
+    return mesh;
+  };
+  const auto mesh_2d = MakeMesh(mfem::Mesh::MakeCartesian2D(4, 4, mfem::Element::TRIANGLE));
+  const auto mesh_3d =
+      MakeMesh(mfem::Mesh::MakeCartesian3D(2, 2, 2, mfem::Element::TETRAHEDRON));
+
+  iodata.problem.type = ProblemType::ELECTROSTATIC;
+  iodata.CheckConfiguration();
+  LaplaceOperator laplace_op(iodata, mesh_3d);
+  CHECK(laplace_op.GetRTSpaces().GetNumLevels() == (use_estimator ? 2 : 0));
+  CHECK(laplace_op.GetStiffnessMatrix());
+
+  iodata.problem.type = ProblemType::BOUNDARYMODE;
+  iodata.CheckConfiguration();
+  MaterialOperator mat_op(iodata, *mesh_2d.back());
+  BoundaryModeOperator mode_op(iodata, mesh_2d, mat_op);
+  CHECK(mode_op.GetRTSpaceHierarchy().GetNumLevels() == (use_estimator ? 2 : 0));
+
+  iodata.problem.type = ProblemType::EIGENMODE;
+  iodata.CheckConfiguration();
+  SpaceOperator space_op(iodata, mesh_3d);
+  CHECK(space_op.GetRTSpaces().GetNumLevels() == (use_estimator ? 2 : 1));
+  CHECK(space_op.GetRTSpace().GetMaxElementOrder() == 2);
 }
 
 }  // namespace palace

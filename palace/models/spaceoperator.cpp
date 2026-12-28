@@ -54,14 +54,19 @@ SpaceOperator::SpaceOperator(const config::SolverData &solver,
         solver.linear.mg_coarsening, false)),
     rt_fecs(fem::ConstructFECollections<mfem::RT_FECollection>(
         solver.order - 1, mesh.back()->Dimension(),
-        solver.linear.estimator_mg ? solver.linear.mg_max_levels : 1,
+        (solver.linear.estimator && solver.linear.estimator_mg)
+            ? solver.linear.mg_max_levels
+            : 1,
         solver.linear.mg_coarsening, false)),
     nd_fespaces(fem::ConstructFiniteElementSpaceHierarchy<mfem::ND_FECollection>(
         solver.linear.mg_max_levels, mesh, nd_fecs, &dbc_attr, &nd_dbc_tdof_lists)),
     h1_fespaces(fem::ConstructFiniteElementSpaceHierarchy<mfem::H1_FECollection>(
         solver.linear.mg_max_levels, mesh, h1_fecs, &dbc_attr, &h1_dbc_tdof_lists)),
     rt_fespaces(fem::ConstructFiniteElementSpaceHierarchy<mfem::RT_FECollection>(
-        solver.linear.estimator_mg ? solver.linear.mg_max_levels : 1, mesh, rt_fecs)),
+        (solver.linear.estimator && solver.linear.estimator_mg)
+            ? solver.linear.mg_max_levels
+            : 1,
+        mesh, rt_fecs)),
     mat_op(domains.materials, boundaries.periodic, problem_type, *mesh.back(), domains.pml,
            solver.order),
     current_dipole_op(domains.current_dipole, units, *mesh.back()),

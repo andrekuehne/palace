@@ -2652,7 +2652,8 @@ void PostOperator<solver_t>::ConfigureReducedPostprocessing(const RomOperator &r
     return;
   }
   // Lumped-port voltages are linear in E and the basis is real, so the voltages at any
-  // frequency are the reduced solution applied to the voltages of the basis vectors.
+  // frequency are the reduced solution applied to the voltages of the basis vectors. The
+  // imaginary part of E is not set yet without the error estimate.
   const auto &lumped_port_op = fem_op->GetLumpedPortOp();
   reduced_port_V.resize(lumped_port_op.Size(), n);
   E->Imag() = 0.0;

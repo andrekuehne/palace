@@ -275,8 +275,9 @@ Also, at the final step of the simulation the following element-wise quantities 
 for visualization:
 
   - Mesh partitioning (1-based): `Rank`
-  - Error indicator: `Indicator` (not with `config["Solver"]["Linear"]["Estimator"]` set to
-    `false`)
+  - Error indicator: `Indicator` (not with
+    [`config["Solver"]["Linear"]["Estimator"]`](../config/reference.md#config-solver-linear)
+    set to `false`)
 
 When saving fields in the grid function (GLVis) format, the file names have the format
 `Field_xxxxxx.gf.yyyyyy` where `Field` is the variable name of the postprocessed scalar
