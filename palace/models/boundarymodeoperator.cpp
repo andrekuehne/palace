@@ -192,11 +192,6 @@ void BoundaryModeOperator::SetUpFESpaces(const std::vector<std::unique_ptr<Mesh>
       solver_order, dim, mg.mg_max_levels, mg.mg_coarsening, false);
   h1_aux_fecs = fem::ConstructFECollections<mfem::H1_FECollection>(
       solver_order, dim, mg.mg_max_levels, mg.mg_coarsening, false);
-  // RT collection for estimator flux recovery (order = solver_order - 1 since the
-  // recovered flux lives one polynomial degree below the primary ND space).
-  const int rt_mg_max_levels = mg.estimator_mg ? mg.mg_max_levels : 1;
-  rt_fecs = fem::ConstructFECollections<mfem::RT_FECollection>(
-      solver_order - 1, dim, rt_mg_max_levels, mg.mg_coarsening, false);
 
   nd_fespaces = fem::ConstructFiniteElementSpaceHierarchy<mfem::ND_FECollection>(
       mg.mg_max_levels, mesh, nd_fecs, &dbc_bcs, &nd_dbc_tdof_lists);
@@ -204,8 +199,16 @@ void BoundaryModeOperator::SetUpFESpaces(const std::vector<std::unique_ptr<Mesh>
       mg.mg_max_levels, mesh, h1_fecs, &dbc_bcs, &h1_dbc_tdof_lists);
   h1_aux_fespaces = fem::ConstructFiniteElementSpaceHierarchy<mfem::H1_FECollection>(
       mg.mg_max_levels, mesh, h1_aux_fecs, &dbc_bcs, &h1_aux_dbc_tdof_lists);
-  rt_fespaces = fem::ConstructFiniteElementSpaceHierarchy<mfem::RT_FECollection>(
-      rt_mg_max_levels, mesh, rt_fecs);
+  if (mg.estimator)
+  {
+    // RT spaces for estimator flux recovery (order = solver_order - 1 since the recovered
+    // flux lives one polynomial degree below the primary ND space).
+    const int rt_mg_max_levels = mg.estimator_mg ? mg.mg_max_levels : 1;
+    rt_fecs = fem::ConstructFECollections<mfem::RT_FECollection>(
+        solver_order - 1, dim, rt_mg_max_levels, mg.mg_coarsening, false);
+    rt_fespaces = fem::ConstructFiniteElementSpaceHierarchy<mfem::RT_FECollection>(
+        rt_mg_max_levels, mesh, rt_fecs);
+  }
 
   // L2 curl space for 2D B-field.
   l2_curl_fec = std::make_unique<mfem::L2_FECollection>(

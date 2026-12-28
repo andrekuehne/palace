@@ -34,11 +34,9 @@ public:
   // Access FE spaces.
   FiniteElementSpace &GetNDSpace() { return nd_fespaces.GetFinestFESpace(); }
   FiniteElementSpace &GetH1Space() { return h1_fespaces.GetFinestFESpace(); }
-  FiniteElementSpace &GetRTSpace() { return rt_fespaces.GetFinestFESpace(); }
   FiniteElementSpace &GetCurlSpace() { return *l2_curl_fespace; }
   const FiniteElementSpace &GetNDSpace() const { return nd_fespaces.GetFinestFESpace(); }
   const FiniteElementSpace &GetH1Space() const { return h1_fespaces.GetFinestFESpace(); }
-  const FiniteElementSpace &GetRTSpace() const { return rt_fespaces.GetFinestFESpace(); }
   const FiniteElementSpace &GetCurlSpace() const { return *l2_curl_fespace; }
 
   // Access space hierarchies (for error estimation and multigrid).
@@ -106,7 +104,8 @@ private:
   // Non-owning pointer to the caller-owned solve mesh.
   Mesh *solve_mesh;
 
-  // FE collections and space hierarchies.
+  // FE collections and space hierarchies. The RT spaces are only used for error estimation,
+  // and empty without it.
   std::vector<std::unique_ptr<mfem::ND_FECollection>> nd_fecs;
   std::vector<std::unique_ptr<mfem::H1_FECollection>> h1_fecs;
   std::vector<std::unique_ptr<mfem::H1_FECollection>> h1_aux_fecs;

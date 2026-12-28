@@ -89,8 +89,9 @@ private:
   std::vector<mfem::Array<int>> nd_dbc_tdof_lists, h1_dbc_tdof_lists, aux_bdr_tdof_lists;
 
   // Objects defining the finite element spaces for the electric field (Nedelec) and
-  // magnetic flux density (Raviart-Thomas) on the given mesh. The H1 spaces are used for
-  // various purposes throughout the code including postprocessing.
+  // magnetic flux density (Raviart-Thomas) on the given mesh. The coarse RT spaces are only
+  // used for error estimation. The H1 spaces are used for various purposes throughout the
+  // code including postprocessing.
   std::vector<std::unique_ptr<mfem::ND_FECollection>> nd_fecs;
   std::vector<std::unique_ptr<mfem::H1_FECollection>> h1_fecs;
   std::vector<std::unique_ptr<mfem::RT_FECollection>> rt_fecs;

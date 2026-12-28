@@ -4,6 +4,8 @@
 #include "laplaceoperator.hpp"
 
 #include <set>
+#include <string>
+#include <fmt/format.h>
 #include "fem/bilinearform.hpp"
 #include "fem/integrator.hpp"
 #include "fem/mesh.hpp"
@@ -29,18 +31,23 @@ LaplaceOperator::LaplaceOperator(const config::BoundaryData &boundaries,
         solver.order, mesh.back()->Dimension(), solver.linear.mg_max_levels,
         solver.linear.mg_coarsening, false)),
     nd_fec(std::make_unique<mfem::ND_FECollection>(solver.order, mesh.back()->Dimension())),
-    rt_fecs(fem::ConstructFECollections<mfem::RT_FECollection>(
-        solver.order - 1, mesh.back()->Dimension(),
-        solver.linear.estimator_mg ? solver.linear.mg_max_levels : 1,
-        solver.linear.mg_coarsening, false)),
     h1_fespaces(fem::ConstructFiniteElementSpaceHierarchy<mfem::H1_FECollection>(
         solver.linear.mg_max_levels, mesh, h1_fecs, &dbc_attr, &dbc_tdof_lists)),
     nd_fespace(*mesh.back(), nd_fec.get()),
-    rt_fespaces(fem::ConstructFiniteElementSpaceHierarchy<mfem::RT_FECollection>(
-        solver.linear.estimator_mg ? solver.linear.mg_max_levels : 1, mesh, rt_fecs)),
     mat_op(materials, boundaries.periodic, problem_type, *mesh.back()),
     source_attr_lists(ConstructSources(boundaries.terminal))
 {
+  if (solver.linear.estimator)
+  {
+    const int rt_mg_max_levels =
+        solver.linear.estimator_mg ? solver.linear.mg_max_levels : 1;
+    rt_fecs = fem::ConstructFECollections<mfem::RT_FECollection>(
+        solver.order - 1, mesh.back()->Dimension(), rt_mg_max_levels,
+        solver.linear.mg_coarsening, false);
+    rt_fespaces = fem::ConstructFiniteElementSpaceHierarchy<mfem::RT_FECollection>(
+        rt_mg_max_levels, mesh, rt_fecs);
+  }
+
   // Print essential BC information.
   if (dbc_attr.Size())
   {
@@ -143,16 +150,22 @@ namespace
 
 void PrintHeader(const mfem::ParFiniteElementSpace &h1_fespace,
                  const mfem::ParFiniteElementSpace &nd_fespace,
-                 const mfem::ParFiniteElementSpace &rt_fespace, bool &print_hdr)
+                 const FiniteElementSpaceHierarchy &rt_fespaces, bool &print_hdr)
 {
   if (print_hdr)
   {
+    std::string rt_unknowns;
+    if (rt_fespaces.GetNumLevels() > 0)
+    {
+      const mfem::ParFiniteElementSpace &rt_fespace = rt_fespaces.GetFinestFESpace();
+      rt_unknowns = fmt::format(", RT (p = {:d}): {:d}", rt_fespace.GetMaxElementOrder(),
+                                rt_fespace.GlobalTrueVSize());
+    }
     Mpi::Print("\nAssembling system matrices, number of global unknowns:\n"
-               " H1 (p = {:d}): {:d}, ND (p = {:d}): {:d}, RT (p = {:d}): {:d}\n Operator "
+               " H1 (p = {:d}): {:d}, ND (p = {:d}): {:d}{}\n Operator "
                "assembly level: {}\n",
                h1_fespace.GetMaxElementOrder(), h1_fespace.GlobalTrueVSize(),
-               nd_fespace.GetMaxElementOrder(), nd_fespace.GlobalTrueVSize(),
-               rt_fespace.GetMaxElementOrder(), rt_fespace.GlobalTrueVSize(),
+               nd_fespace.GetMaxElementOrder(), nd_fespace.GlobalTrueVSize(), rt_unknowns,
                (h1_fespace.GetMaxElementOrder() >= BilinearForm::pa_order_threshold)
                    ? "Partial"
                    : "Full");
@@ -182,7 +195,7 @@ std::unique_ptr<Operator> LaplaceOperator::GetStiffnessMatrix()
 {
   // When partially assembled, the coarse operators can reuse the fine operator quadrature
   // data if the spaces correspond to the same mesh.
-  PrintHeader(GetH1Space(), GetNDSpace(), GetRTSpace(), print_hdr);
+  PrintHeader(GetH1Space(), GetNDSpace(), GetRTSpaces(), print_hdr);
 
   constexpr bool skip_zeros = false;
   MaterialPropertyCoefficient epsilon_func(mat_op.GetAttributeToMaterial(),
