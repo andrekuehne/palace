@@ -43,7 +43,8 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     response to the reduced basis as the column `anchor_<index>_re`, with the screening
     frequency, or a list of them, set by `Solver.Driven.AdaptiveCircuitSynthesisAnchorFreq`.
     SchemaVer 6-4-0
-    [PR 1157](https://github.com/awslabs/palace/pull/1157).
+    [PR 1157](https://github.com/awslabs/palace/pull/1157),
+    [PR 1425](https://github.com/awslabs/palace/pull/1425).
   - Incident plane wave excitations (`Domains.PlaneWave`) for driven simulations, with the
     total-field/scattered-field formulation, in the uniform and adaptive frequency sweeps.
     The outputs use the total field, the far field the scattered field, and with a far-field
@@ -61,7 +62,8 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     conductivity `σ(ω) = σ₁ - iσ₂`, in driven, boundary mode, and eigenmode simulations,
     and an optional `"Permittivity"` of the conductor on finite conductivity boundaries,
     which models superconducting films by their surface impedance. SchemaVer 6-7-0
-    [PR 1309](https://github.com/awslabs/palace/pull/1309).
+    [PR 1309](https://github.com/awslabs/palace/pull/1309),
+    [PR 1371](https://github.com/awslabs/palace/pull/1371).
   - Added shape and material sensitivities. With the `"Sensitivity"` section, *Palace*
     writes the derivatives of the capacitance and inductance matrices (electrostatic and
     magnetostatic simulations), and of the frequencies and quality factors of the eigenmodes,
@@ -94,7 +96,7 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
   - Added `config["Solver"]["Linear"]["Estimator"]`. With `false`, simulations without
     adaptive mesh refinement skip the error estimate, which saves its time and memory:
     `error-indicators.csv` and the `Indicator` field are then not written, and all other
-    results are unchanged. With the default, `true`, nothing changes. SchemaVer 7-2-0
+    results are unchanged. With the default, `true`, nothing changes. SchemaVer 8-1-0
   - Floquet port S-parameters (`port-floquet-S.csv`) for the excitations of a plane wave on
     a periodic cell, normalized to the incident plane wave: the reflection and transmission
     coefficients of each diffraction order
@@ -146,6 +148,11 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     one entry, so they cannot be empty. A `"VoltagePath"` needs at least two points, and a
     `"CurrentPath"` at least three. SchemaVer 7-0-0
     [PR 1370](https://github.com/awslabs/palace/pull/1370).
+  - Uniform driven sweeps with several excitations now solve all excitations at each
+    frequency before the next one. `config["Solver"]["Driven"]["Restart"]` and the solve
+    numbers in the log count the solves in this order, and the rows of `farfield-rE.csv` and
+    `farfield-rcs.csv` follow it. SchemaVer 8-0-0
+    [PR 1397](https://github.com/awslabs/palace/pull/1397).
   - A far-field surface (`Boundaries.Postprocessing.FarField`) on a periodic boundary (a
     donor or receiver attribute of `Boundaries.Periodic`) is now an error: it cuts through
     the periodic structure, and its integral is not a far field. So is an interior far-field
@@ -193,6 +200,9 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
   - Uniform driven frequency sweeps assemble the frequency-independent lumped port and
     surface current excitation once per excitation, on the excited boundary attributes
     only. [PR 1373](https://github.com/awslabs/palace/pull/1373).
+  - Uniform driven sweeps with several excitations assemble the system matrix and the
+    preconditioner, and solve for the wave port modes, once per frequency instead of once
+    per excitation and frequency. [PR 1397](https://github.com/awslabs/palace/pull/1397).
   - For eigenmode problems without frequency-dependent terms, such as wave ports or
     second-order absorbing boundaries, the linear solver applies the finest level of the
     multigrid preconditioner as the system operator, instead of the stiffness, damping, and
@@ -380,6 +390,17 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     the number of local mesh elements!" when none of the requested modes is propagating,
     for example below cutoff (a regression of PR 1048, not in version 0.20.0).
     [PR 1355](https://github.com/awslabs/palace/pull/1355).
+  - Fixed the sign of `"Absorbing"` boundaries next to a material with a frequency-dependent
+    permittivity in eigenmode simulations: for some damped modes at a frequency where
+    Re{ε} < 0, for example below the plasma frequency of a `"Drude"` material, the boundary
+    condition was that of a growing instead of a decaying wave. In driven simulations, it
+    was for a permittivity with gain where Re{ε} < 0.
+    [PR 1371](https://github.com/awslabs/palace/pull/1371).
+  - Improved the convergence of the `"Hybrid"` nonlinear eigenvalue solver, most of all for
+    modes with strong damping: it took many iterations, stalled, or converged to a mode
+    farther from the target, and the eigenvectors of a degenerate mode could be nearly
+    parallel.
+    [PR 1371](https://github.com/awslabs/palace/pull/1371).
   - Fixed the PML quadrature unit test hanging on 3 or more MPI processes.
     [PR 1366](https://github.com/awslabs/palace/pull/1366).
   - Fixed two unit tests that failed on some numbers of MPI processes because they checked
