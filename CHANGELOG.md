@@ -97,6 +97,10 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     a periodic cell, normalized to the incident plane wave: the reflection and transmission
     coefficients of each diffraction order
     [PR 1324](https://github.com/awslabs/palace/pull/1324).
+  - Several wave ports on one port face, each for another mode, for driven simulations with
+    a uniform frequency sweep: active wave ports with the same `"Attributes"` and different
+    values of `"Mode"`, which was an error. The port face absorbs all of these modes, also
+    those below cutoff, and each has its own excitation and S-parameters. SchemaVer 8-1-0
 
 #### Interface Changes
 

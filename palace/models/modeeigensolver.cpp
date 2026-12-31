@@ -580,6 +580,26 @@ void ModeEigenSolver::FindModes()
   // cross-section outrank the propagating mode. The stable sort keeps the order above for
   // exact ties.
   std::ranges::stable_sort(modes, {}, &Mode::distance);
+
+  // Complex modes come in pairs with kₙ² and its conjugate, without losses at the same
+  // distance if Re{kₙ²} > 0, where roundoff would decide the order. Exchange neighbors
+  // until the modes with Im{kₙ²} < 0, for which Im{λ} < 0, are first, also for a degenerate
+  // pair of such pairs.
+  for (bool exchanged = true; exchanged;)
+  {
+    exchanged = false;
+    for (std::size_t i = 0; i + 1 < modes.size(); i++)
+    {
+      const auto l1 = modes[i].lambda, l2 = modes[i + 1].lambda;
+      if (l1.imag() > 10.0 * eig_tol * std::abs(l1) &&
+          std::abs(l1 - std::conj(l2)) < 0.01 * std::abs(l1 - l2))
+      {
+        std::swap(modes[i], modes[i + 1]);
+        std::swap(modes[i].distance, modes[i + 1].distance);
+        exchanged = true;
+      }
+    }
+  }
 }
 
 bool ModeEigenSolver::IsDegenerate(std::complex<double> l1, std::complex<double> l2) const

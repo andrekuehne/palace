@@ -18,9 +18,11 @@
 #include <nlohmann/json.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include "fem/integrator.hpp"
 #include "fem/mesh.hpp"
 #include "fixtures.hpp"
+#include "linalg/ksp.hpp"
 #include "linalg/operator.hpp"
 #include "linalg/vector.hpp"
 #include "models/postoperator.hpp"
@@ -93,6 +95,47 @@ json LoadIrisWaveConfig()
   setup["Model"]["Mesh"] = (iris_dir / mesh_rel).string();
   setup["Problem"]["Output"] = "";
   return setup;
+}
+
+// The S-parameters between the wave ports, each with its index as the excitation, from a
+// solve with GMRES to 1e-10, preconditioned with a sparse direct solve of the system
+// without the low-rank terms of the ports.
+Eigen::MatrixXcd SolveWavePortSParameters(IoData &iodata, SpaceOperator &space_op,
+                                          double omega)
+{
+  auto K = space_op.GetStiffnessMatrix<ComplexOperator>(Operator::DIAG_ONE);
+  auto C = space_op.GetDampingMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+  auto M = space_op.GetMassMatrix<ComplexOperator>(Operator::DIAG_ZERO);
+  auto A2 = space_op.GetExtraSystemOperator(omega, Operator::DIAG_ZERO);
+  auto A = space_op.GetSystemMatrix(
+      std::complex<double>(1.0, 0.0), std::complex<double>(0.0, omega),
+      std::complex<double>(-omega * omega, 0.0), K.get(), C.get(), M.get(), A2.get());
+  auto P = space_op.GetPreconditionerMatrix<ComplexOperator>(
+      std::complex<double>(1.0, 0.0), std::complex<double>(0.0, omega),
+      std::complex<double>(-omega * omega, 0.0), omega);
+  ComplexKspSolver ksp(iodata, space_op.GetNDSpaces(), &space_op.GetH1Spaces());
+  ksp.SetOperators(*A, *P);
+  const auto &wp_op = space_op.GetWavePortOp();
+  const int num_ports = static_cast<int>(wp_op.Size());
+  Eigen::MatrixXcd S(num_ports, num_ports);
+  for (int j = 0; j < num_ports; j++)
+  {
+    ComplexVector RHS;
+    RHS.UseDevice(true);
+    REQUIRE(space_op.GetExcitationVector(j + 1, omega, RHS));
+    ComplexVector e(RHS.Size());
+    e.UseDevice(true);
+    e = 0.0;
+    ksp.Mult(RHS, e);
+    GridFunction E(space_op.GetNDSpace(), true);
+    E.Real().SetFromTrueDofs(e.Real());
+    E.Imag().SetFromTrueDofs(e.Imag());
+    for (int i = 0; i < num_ports; i++)
+    {
+      S(i, j) = wp_op.GetPort(i + 1).GetSParameter(E) - ((i == j) ? 1.0 : 0.0);
+    }
+  }
+  return S;
 }
 
 }  // namespace
@@ -1961,4 +2004,347 @@ TEST_CASE("WavePortOperator modes of degenerate pairs",
       }
     }
   }
+}
+
+// The wave ports for several modes of one face absorb each of these without reflection,
+// also a mode below cutoff, whose field decays to the other end of the guide. The circular
+// guide has the TE11 pair and TM01, which is below cutoff at the lower frequency. The two
+// ends have the pair in directions of their own.
+TEST_CASE("WavePortOperator several modes on one face",
+          "[waveportoperator][Serial][Parallel]")
+{
+  const double freq = GENERATE(3.4, 2.6);
+  const bool floquet = GENERATE(false, true);
+  CAPTURE(freq, floquet);
+  const auto dir = fs::path(PALACE_TEST_DATA_DIR) / "regression" / "input" / "cylinder";
+  auto config = IoData::ParseAndValidate((dir / "driven_wave_tm.json").string().c_str());
+  config["Model"]["Mesh"] = (dir / "mesh" / "cylinder_prism.msh").string();
+  config["Problem"]["Output"] = "";
+  config["Solver"]["Order"] = 3;
+  config["Solver"]["Linear"] = {{"Type", "Default"},
+                                {"KSPType", "GMRES"},
+                                {"Tol", 1.0e-10},
+                                {"MGMaxLevels", 1},
+                                {"ComplexCoarseSolve", true}};
+  config["Boundaries"]["PEC"]["Attributes"] = {4};
+  if (floquet)
+  {
+    config["Boundaries"]["Periodic"] = {{"FloquetWaveVector", {0.3, 0.2, 0.25}},
+                                        {"BoundaryPairs", json::array()}};
+  }
+  // The first end lists its modes in the reverse order.
+  constexpr int num_modes = 3;
+  const std::vector<int> modes = {3, 2, 1, 1, 2, 3};
+  auto &ports = config["Boundaries"]["WavePort"] = json::array();
+  for (int i = 0; i < 2 * num_modes; i++)
+  {
+    ports.push_back({{"Index", i + 1},
+                     {"Attributes", {(i < num_modes) ? 2 : 3}},
+                     {"Mode", modes[i]},
+                     {"Excitation", i + 1}});
+  }
+  IoData iodata(config, /*print=*/false);
+  auto mesh_io = LoadScaleParMesh(iodata, Mpi::World());
+  SpaceOperator space_op(iodata, mesh_io);
+  const double omega = 2.0 * std::numbers::pi *
+                       iodata.units.Nondimensionalize<Units::ValueType::FREQUENCY>(freq);
+  const auto S = SolveWavePortSParameters(iodata, space_op, omega);
+
+  // The amplitude of each incident mode at the other end, |exp(-i kₙ L)|, with the zeros of
+  // J1' and J0, the cutoff wavenumbers times the radius a, and L = 2 a.
+  const double epsilon_r = 2.08;
+  const double a = iodata.units.Nondimensionalize<Units::ValueType::LENGTH>(2.74e-2);
+  for (int j = 0; j < 2 * num_modes; j++)
+  {
+    const double kc = (modes[j] < 3 ? 1.841184 : 2.404826) / a;
+    const double alpha = std::sqrt(std::max(kc * kc - epsilon_r * omega * omega, 0.0));
+    for (int i = 0; i < 2 * num_modes; i++)
+    {
+      CAPTURE(i, j, S(i, j));
+      if ((i < num_modes) == (j < num_modes) || (modes[i] < 3) != (modes[j] < 3))
+      {
+        CHECK(std::abs(S(i, j)) < 1.0e-3);
+      }
+    }
+    CAPTURE(j);
+    CHECK_THAT(S.col(j).norm(), WithinRel(std::exp(-2.0 * a * alpha), 5.0e-3));
+  }
+}
+
+// A straight guide along z with the cross-section 1 x height and with one layer of elements
+// for each entry of materials, which gives the material of an element from its center in
+// the cross-section, of these relative permittivities and loss tangents. The wave ports at
+// z = 0 have the modes from first_mode, those at the other end, if it is not shorted, the
+// same modes, and each has its own excitation.
+struct InhomogeneousGuide
+{
+  struct Options
+  {
+    int num_modes, first_mode = 1;
+    bool shorted = false;
+    double height = 0.8;
+  };
+  static constexpr double dz = 0.25;
+  IoData iodata;
+  std::vector<std::unique_ptr<Mesh>> mesh;
+  std::unique_ptr<SpaceOperator> space_op;
+
+  static json MakeConfig(const std::vector<std::pair<double, double>> &permittivity,
+                         const Options &options)
+  {
+    json config;
+    config["Problem"] = {{"Type", "Driven"}, {"Output", ""}};
+    config["Model"] = {{"Mesh", "test.msh"}};
+    for (const auto &[epsilon_r, loss_tan] : permittivity)
+    {
+      auto &materials = config["Domains"]["Materials"];
+      materials.push_back({{"Attributes", {materials.size() + 1}},
+                           {"Permittivity", epsilon_r},
+                           {"LossTan", loss_tan}});
+    }
+    config["Boundaries"]["PEC"]["Attributes"] = {2, 3, 4, 5};
+    if (options.shorted)
+    {
+      config["Boundaries"]["PEC"]["Attributes"].push_back(6);
+    }
+    for (int i = 0; i < (options.shorted ? 1 : 2) * options.num_modes; i++)
+    {
+      config["Boundaries"]["WavePort"].push_back(
+          {{"Index", i + 1},
+           {"Attributes", {(i < options.num_modes) ? 1 : 6}},
+           {"Mode", i % options.num_modes + options.first_mode},
+           {"Excitation", i + 1},
+           {"EigenTol", 1.0e-9}});
+    }
+    config["Solver"] = {{"Order", 3},
+                        {"Driven", {{"Samples", {{{"Type", "Point"}, {"Freq", {1.0}}}}}}},
+                        {"Linear",
+                         {{"KSPType", "GMRES"},
+                          {"Tol", 1.0e-10},
+                          {"MGMaxLevels", 1},
+                          {"ComplexCoarseSolve", true}}}};
+    return config;
+  }
+
+  InhomogeneousGuide(const std::vector<std::pair<double, double>> &permittivity,
+                     const std::vector<std::function<int(double, double)>> &materials,
+                     const Options &options)
+    : iodata(MakeConfig(permittivity, options), /*print=*/false)
+  {
+    iodata.CheckConfiguration();
+    const int nz = static_cast<int>(materials.size());
+    auto box = mfem::Mesh::MakeCartesian3D(4, 4, nz, mfem::Element::HEXAHEDRON, 1.0,
+                                           options.height, nz * dz);
+    mfem::Vector center(3);
+    for (int e = 0; e < box.GetNE(); e++)
+    {
+      box.GetElementCenter(e, center);
+      box.SetAttribute(e,
+                       materials[static_cast<int>(center(2) / dz)](center(0), center(1)));
+    }
+    box.SetAttributes();
+    mesh.push_back(
+        std::make_unique<Mesh>(std::make_unique<mfem::ParMesh>(Mpi::World(), box)));
+    space_op =
+        std::make_unique<SpaceOperator>(iodata.solver, iodata.domains, iodata.boundaries,
+                                        iodata.problem.type, iodata.units, mesh);
+  }
+};
+
+// The modes of a guide which is partly filled are hybrid, and their transverse fields are
+// not orthogonal to each other. With the dielectric in one corner and without losses, the
+// modes 2 and 3 below cutoff are a pair of complex modes, which carry no power.
+TEST_CASE("WavePortOperator several hybrid modes on one face",
+          "[waveportoperator][Serial][Parallel]")
+{
+  const auto [corner, loss_tan] =
+      GENERATE(table<bool, double>({{false, 0.0}, {false, 0.1}, {true, 0.0}}));
+  CAPTURE(corner, loss_tan);
+  const double omega = corner ? 2.2 : 4.0;
+  const int num_modes = corner ? 3 : 4;
+  auto GetMaterial = [filled_corner = corner](double x, double y)
+  { return (y < 0.4 && (!filled_corner || x < 0.5)) ? 1 : 2; };
+  InhomogeneousGuide guide({{corner ? 6.0 : 4.0, loss_tan}, {1.0, 0.0}},
+                           {GetMaterial, GetMaterial}, {.num_modes = num_modes});
+  auto &wp_op = guide.space_op->GetWavePortOp();
+  const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op, omega);
+  if (corner)
+  {
+    const auto kn = wp_op.GetWavePortKn(2, omega);
+    REQUIRE(kn.real() > 0.1);
+    REQUIRE(std::abs(wp_op.GetWavePortKn(3, omega) + std::conj(kn)) < 1.0e-6);
+  }
+  for (int j = 0; j < 2 * num_modes; j++)
+  {
+    const auto kn = wp_op.GetWavePortKn(j + 1, omega);
+    for (int i = 0; i < 2 * num_modes; i++)
+    {
+      const bool same_mode = (i % num_modes == j % num_modes) && i != j;
+      CAPTURE(i, j, kn, S(i, j));
+      CHECK_THAT(std::abs(S(i, j)),
+                 WithinAbs(same_mode ? std::exp(kn.imag() * 2.0 * guide.dz) : 0.0, 1.0e-3));
+    }
+  }
+}
+
+// In front of an obstacle in a shorted guide, the propagating modes return the power which
+// they bring. This needs the outgoing root of kₙ² for all modes, also for a pair of complex
+// modes with Re{kₙ²} > 0, and at the higher frequencies for a backward wave, mode 3.
+TEST_CASE("WavePortOperator outgoing modes of an inhomogeneous guide",
+          "[waveportoperator][Serial][Parallel]")
+{
+  auto Guide = [](double x, double y) { return (x < 0.5 && y < 0.4) ? 1 : 2; };
+  auto Obstacle = [](double x, double y) { return (x > 0.25 && y < 0.6) ? 3 : 2; };
+  const std::vector<std::pair<double, double>> permittivity = {
+      {6.0, 0.0}, {1.0, 0.0}, {3.0, 0.0}};
+  auto GetPower = [](const Eigen::MatrixXcd &S, const std::vector<int> &propagating, int j)
+  {
+    double power = 0.0;
+    for (int i : propagating)
+    {
+      power += std::norm(S(i, j));
+    }
+    return power;
+  };
+  SECTION("All propagating modes")
+  {
+    const bool backward = GENERATE(false, true);
+    const double omega = backward ? 2.745 : 2.68;
+    InhomogeneousGuide guide(permittivity, {Guide, Guide, Obstacle, Obstacle},
+                             {.num_modes = 6, .shorted = true});
+    auto &wp_op = guide.space_op->GetWavePortOp();
+    const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op, omega);
+    std::vector<int> propagating;
+    for (int i = 0; i < 6; i++)
+    {
+      const auto kn = wp_op.GetWavePortKn(i + 1, omega);
+      CAPTURE(backward, i, kn);
+      CHECK(kn.imag() < 1.0e-6);
+      if (std::abs(kn.imag()) < 1.0e-6)
+      {
+        propagating.push_back(i);
+      }
+      CHECK(((i == 2) ? kn.real() < -0.1 : (i > 2 || kn.real() > 0.1)));
+    }
+    CHECK(propagating.size() == (backward ? 3 : 1));
+    for (int j : propagating)
+    {
+      CAPTURE(backward, j);
+      CHECK_THAT(GetPower(S, propagating, j), WithinAbs(1.0, 1.0e-2));
+    }
+  }
+  SECTION("Only the backward wave and a mode below cutoff")
+  {
+    // The port face absorbs the modes which are not listed, or at least does not amplify
+    // them, also with a backward wave as the lowest listed mode.
+    InhomogeneousGuide guide(permittivity, {Guide, Guide, Obstacle, Obstacle},
+                             {.num_modes = 2, .first_mode = 3, .shorted = true});
+    const double omega = 2.766;
+    const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op, omega);
+    REQUIRE(guide.space_op->GetWavePortOp().GetWavePortKn(1, omega).real() < -0.1);
+    CHECK(GetPower(S, {0}, 0) < 1.0);
+
+    // The port face is still matched to the backward wave itself.
+    InhomogeneousGuide straight(permittivity, {Guide, Guide},
+                                {.num_modes = 2, .first_mode = 3});
+    const auto S0 = SolveWavePortSParameters(straight.iodata, *straight.space_op, omega);
+    CHECK_THAT(std::abs(S0(0, 0)), WithinAbs(0.0, 1.0e-3));
+    CHECK_THAT(std::abs(S0(2, 0)), WithinAbs(1.0, 1.0e-3));
+  }
+  SECTION("Order of complex modes")
+  {
+    // The modes of a pair are at the same distance from the target for Re{kₙ²} > 0, but
+    // have the same order at all frequencies, also for two pairs which are degenerate.
+    const bool square = GENERATE(false, true);
+    auto Rod = [](double x, double y)
+    { return (std::abs(x - 0.5) < 0.25 && std::abs(y - 0.5) < 0.25) ? 1 : 2; };
+    InhomogeneousGuide guide({{square ? 20.0 : 6.0, 0.0}, {1.0, 0.0}},
+                             {square ? std::function<int(double, double)>(Rod) : Guide},
+                             {.num_modes = 4, .height = square ? 1.0 : 0.8});
+    auto &wp_op = guide.space_op->GetWavePortOp();
+    const double omega0 = square ? 1.73 : 2.67;
+    const int first = square ? 1 : 2, num = square ? 2 : 1;
+    for (double omega = omega0; omega < omega0 + 0.06; omega += 0.005)
+    {
+      for (int i = first; i < first + num; i++)
+      {
+        const auto kn = wp_op.GetWavePortKn(i, omega);
+        const auto kn_partner = wp_op.GetWavePortKn(i + num, omega);
+        CAPTURE(square, omega, i, kn, kn_partner);
+        CHECK(kn.real() > 0.1);
+        CHECK(kn.imag() < -0.1);
+        CHECK(std::abs(kn_partner + std::conj(kn)) < 1.0e-3);
+      }
+    }
+  }
+}
+
+// Wave ports which cannot share a face stop with an error.
+TEST_CASE("WavePortOperator wave ports which cannot share a face",
+          "[waveportoperator][Serial][Parallel]")
+{
+  json config;
+  config["Problem"] = {{"Type", "Driven"}, {"Output", ""}};
+  config["Model"] = {{"Mesh", "test.msh"}};
+  config["Domains"]["Materials"] = {{{"Attributes", {1}}}};
+  config["Boundaries"]["WavePort"] = {
+      {{"Index", 1}, {"Attributes", {1, 2}}, {"Excitation", true}},
+      {{"Index", 2}, {"Attributes", {2, 1}}, {"Mode", 2}}};
+  config["Solver"] = {{"Order", 1},
+                      {"Driven", {{"Samples", {{{"Type", "Point"}, {"Freq", {1.0}}}}}}}};
+  auto box = mfem::Mesh::MakeCartesian3D(2, 2, 2, mfem::Element::HEXAHEDRON);
+  for (int be = 0; be < box.GetNBE(); be++)
+  {
+    // The face z = 0 has the attributes 1 and 2, the others the attribute 3.
+    const int attr = box.GetBdrAttribute(be);
+    box.SetBdrAttribute(be, (attr == 1) ? 1 + be % 2 : 3);
+  }
+  box.SetAttributes();
+  std::vector<std::unique_ptr<Mesh>> mesh;
+  mesh.push_back(
+      std::make_unique<Mesh>(std::make_unique<mfem::ParMesh>(Mpi::World(), box)));
+  auto Construct = [&](const std::function<void(IoData &, config::WavePortData &)> &change)
+  {
+    IoData iodata(config, /*print=*/false);
+    change(iodata, iodata.boundaries.waveport.at(2));
+    SpaceOperator space_op(iodata.solver, iodata.domains, iodata.boundaries,
+                           iodata.problem.type, iodata.units, mesh);
+  };
+  CHECK_NOTHROW(Construct([](IoData &, config::WavePortData &) {}));
+  CHECK_NOTHROW(Construct(
+      [](IoData &iodata, config::WavePortData &)
+      {
+        // The same size, which is the default for the second mode, and an inactive wave
+        // port for a third mode between the two.
+        auto &ports = iodata.boundaries.waveport;
+        ports.at(1).max_size = ports.at(2).max_size = 17;
+        ports.emplace(3, ports.at(2));
+        ports.at(2).mode_idx = 3;
+        ports.at(2).active = false;
+      }));
+  CHECK_NOTHROW(Construct(
+      [](IoData &iodata, config::WavePortData &port)
+      {
+        port.active = false;
+        port.eig_tol = 1.0e-8;
+        iodata.solver.driven.adaptive_tol = 1.0e-3;
+      }));
+  CHECK_THROWS_WITH(
+      Construct([](IoData &, config::WavePortData &port) { port.attributes = {2}; }),
+      ContainsSubstring("only some of their attributes"));
+  CHECK_THROWS_WITH(
+      Construct([](IoData &, config::WavePortData &port) { port.mode_idx = 1; }),
+      ContainsSubstring("the same \"Mode\""));
+  CHECK_THROWS_WITH(
+      Construct([](IoData &, config::WavePortData &port) { port.eig_tol = 1.0e-8; }),
+      ContainsSubstring("different settings"));
+  CHECK_THROWS_WITH(
+      Construct([](IoData &, config::WavePortData &port) { port.max_size = 40; }),
+      ContainsSubstring("different settings"));
+  CHECK_THROWS_WITH(Construct([](IoData &iodata, config::WavePortData &)
+                              { iodata.solver.driven.adaptive_tol = 1.0e-3; }),
+                    ContainsSubstring("uniform frequency sweep"));
+  CHECK_THROWS_WITH(Construct([](IoData &iodata, config::WavePortData &)
+                              { iodata.problem.type = ProblemType::EIGENMODE; }),
+                    ContainsSubstring("uniform frequency sweep"));
 }

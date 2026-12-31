@@ -52,7 +52,8 @@ enum class ProblemType : char;
 class FiniteElementSpace;
 
 //
-// Wave port data for a single port boundary.
+// Wave port data for a single mode on a port face. Several active wave ports on one port
+// face share its mesh, its finite element spaces and the mode solve.
 //
 class WavePortData
 {
@@ -67,6 +68,11 @@ public:
   bool active;
   bool include_in_synthesis;
   std::complex<double> kn0;
+  // The k_n of the local boundary mass i·k_n·M of the port face and of the
+  // scalar-admittance n×H of all its wave ports: kn0 of the first one, but always one with
+  // Re{k_n} ≥ 0 if that is a backward wave, for which the mass would amplify the fields
+  // without a wave port.
+  std::complex<double> kn_mass = 0.0;
   double omega0;
   mfem::Vector port_normal;
 
@@ -95,7 +101,9 @@ public:
   // Initialize(). Scale the rank-1 terms of the modal correction W_full − W_scalar added to
   // the local boundary mass: W = (−iω/R) s sᵀ. `modal_reaction` uses the full modal n×H
   // (incl. ∇ₜEₙ); `modal_reaction_scalar` uses the scalar-admittance n×H (i·k_n·E_t only),
-  // matching the local mass. Both zero until the first Initialize().
+  // matching the local mass. Both zero until the first Initialize(). A port face has the
+  // local mass of its first wave port only: for the others, the scalar-admittance n×H and
+  // its reaction are those of port_E0t_orth with the k_n of the first one.
   std::complex<double> modal_reaction = 0.0;
   std::complex<double> modal_reaction_scalar = 0.0;
 
@@ -121,9 +129,10 @@ public:
   };
 
 private:
-  // Complex power overlap P = ∫_Γ (E_mode x H_mode⋆)·n of the normalized mode (|P| = 1),
-  // twice its complex time-averaged power, recomputed each Initialize(): unity for a
-  // lossless propagating mode, complex for a lossy one. Zero until the first Initialize().
+  // Complex power overlap P = ∫_Γ (E_mode x H_mode⋆)·n of the normalized mode (|P| = 1, or
+  // less on a shared port face, see Normalize), twice its complex time-averaged power,
+  // recomputed each Initialize(): unity for a lossless propagating mode, complex for a
+  // lossy one. Zero until the first Initialize().
   std::complex<double> modal_power = 0.0;
 
   // List of all boundary attributes making up this port boundary, and the corresponding
@@ -133,10 +142,10 @@ private:
 
   // SubMesh data structures to define finite element spaces and grid functions on the
   // SubMesh corresponding to this port boundary.
-  std::unique_ptr<Mesh> port_mesh;
-  std::unique_ptr<mfem::FiniteElementCollection> port_nd_fec, port_h1_fec;
-  std::unique_ptr<FiniteElementSpace> port_nd_fespace, port_h1_fespace;
-  std::unique_ptr<mfem::ParTransferMap> port_nd_transfer;
+  std::shared_ptr<Mesh> port_mesh;
+  std::shared_ptr<mfem::FiniteElementCollection> port_nd_fec, port_h1_fec;
+  std::shared_ptr<FiniteElementSpace> port_nd_fespace, port_h1_fespace;
+  std::shared_ptr<mfem::ParTransferMap> port_nd_transfer;
   std::unordered_map<int, int> submesh_parent_elems;
   mfem::Array<int> port_dbc_tdof_list;
 
@@ -186,6 +195,39 @@ private:
   bool warned_reaction = false;
   void WarnReaction();
 
+  // The active wave ports on the same port face with a lower mode, in ascending order (not
+  // owned, empty for a single wave port). The first one has the mode solver for all of
+  // them, which finds num_modes modes, of which num_converged did in the last solve at a
+  // real frequency (on the processes of port_comm).
+  std::vector<WavePortData *> lower_ports;
+  int num_modes, num_converged = 0;
+  WavePortData &FirstPort() { return lower_ports.empty() ? *this : *lower_ports.front(); }
+  const WavePortData &FirstPort() const
+  {
+    return lower_ports.empty() ? *this : *lower_ports.front();
+  }
+
+  // The field of the scalar-admittance n×H: that of the mode for the first wave port on a
+  // port face. For the others, port_E0t_orth is the part of the tangential field of the
+  // mode which is orthogonal to those of the lower wave ports under the local boundary mass
+  // (SetUpScalarForms).
+  std::unique_ptr<GridFunction> port_E0t_orth;
+  const GridFunction &GetScalarField() const
+  {
+    return port_E0t_orth ? *port_E0t_orth : *port_E0t;
+  }
+
+  // Change the mode of the last solve to the outgoing one, if kn0 is the other root.
+  void SetOutgoing();
+
+  void SetUpScalarForms();
+
+  // Assemble the full forms of the normalized mode and the scalar-admittance forms of
+  // GetScalarField, multiplied by the given wave.
+  void AssembleForms(const FloquetPhase::Wave &wave, mfem::LinearForm &sr,
+                     mfem::LinearForm &si, mfem::LinearForm &sr_scalar,
+                     mfem::LinearForm &si_scalar) const;
+
   // Communicator for the processes which own true dofs of this port (null elsewhere), and
   // the lowest of their ranks in the FE space communicator.
   MPI_Comm port_comm = MPI_COMM_NULL;
@@ -194,7 +236,8 @@ private:
   // Grid functions storing the last computed electric field mode on the port, and stored
   // objects for computing functions of the port modes for use as an excitation or in
   // postprocessing.
-  std::unique_ptr<GridFunction> port_E0t, port_E0n, port_S0t, port_E;
+  std::unique_ptr<GridFunction> port_E0t, port_E0n, port_E;
+  std::shared_ptr<GridFunction> port_S0t;
   std::unique_ptr<mfem::LinearForm> port_sr, port_si;
   std::unique_ptr<mfem::LinearForm> port_sr_scalar, port_si_scalar;
 
@@ -218,6 +261,7 @@ private:
   std::unique_ptr<fem::LineIntegrator> voltage_integrator;
 
   void SetUpExcitationVoltagePath(const std::vector<mfem::Vector> &voltage_path);
+  void SetUpPolarity(const config::WavePortData &data);
 
   // Optional polarity attributes (parent-mesh boundary attrs [high, low], signal
   // first, ground second). When non-zero (i.e. set by the user) the mode is flipped
@@ -227,19 +271,34 @@ private:
   std::array<int, 2> polarity_attributes = {0, 0};
 
 public:
-  // 3D submesh constructor: extracts submesh from parent mesh.
+  // 3D submesh constructor: extracts submesh from parent mesh. The mode solver finds the
+  // modes up to num_modes, for all wave ports on the port face.
   WavePortData(const config::WavePortData &data, const config::BoundaryData &boundaries,
                const config::DomainData &domains, ProblemType problem_type,
                const config::LinearSolverData &linear, const Units &units,
                const MaterialOperator &mat_op, mfem::ParFiniteElementSpace &nd_fespace,
-               mfem::ParFiniteElementSpace &h1_fespace, const mfem::Array<int> &dbc_attr);
+               mfem::ParFiniteElementSpace &h1_fespace, const mfem::Array<int> &dbc_attr,
+               int num_modes);
+
+  // Another active wave port on the port face of an existing one, for a higher mode. Uses
+  // the data of the existing one, which needs to exist as long.
+  WavePortData(const config::WavePortData &data, WavePortData &lower_port);
 
   ~WavePortData();
+
+  // Whether this wave port has the lowest mode index of those which share its port face,
+  // whatever its own index is. The local boundary mass of the port face has the propagation
+  // constant of this mode.
+  [[nodiscard]] bool IsFirstOnFace() const { return lower_ports.empty(); }
+  [[nodiscard]] bool IsOnSharedFace() const
+  {
+    return !IsFirstOnFace() || num_modes > mode_idx;
+  }
 
   [[nodiscard]] constexpr bool HasExcitation() const { return excitation != 0; }
   [[nodiscard]] bool HasVoltageCoords() const { return has_voltage_coords; }
 
-  const ModeEigenSolver &GetModeSolver() const { return *mode_solver; }
+  const ModeEigenSolver &GetModeSolver() const { return *FirstPort().mode_solver; }
   const auto &GetAttrList() const { return attr_list; }
   const auto &GetAttrMarker() const { return attr_marker; }
 

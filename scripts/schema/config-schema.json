@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "urn:palace:schema:8-0-1",
+  "$id": "urn:palace:schema:8-1-0",
   "title": "Configuration File Schema",
   "description": "Palace configuration file schema for 3D electromagnetic simulations.",
   "type": "object",
@@ -282,7 +282,7 @@
         "WavePort": {
           "type": "array",
           "title": "Wave Port",
-          "description": "Array of numeric wave port boundary conditions. Wave ports can only be specified on the true boundary of the computational domain (they must be \"one-sided\"). A 2D boundary mode eigenproblem is solved on each wave port to compute the port mode shape. Only available for frequency domain driven and eigenmode simulations.",
+          "description": "Array of numeric wave port boundary conditions. Wave ports can only be specified on the true boundary of the computational domain (they must be \"one-sided\"). A 2D boundary mode eigenproblem is solved on each wave port to compute the port mode shape. For driven simulations with a uniform frequency sweep, several active wave ports can have the same `\"Attributes\"`, each with another `\"Mode\"`, see the [boundary conditions guide](../guide/boundaries.md#Lumped-and-wave-port-excitation). Only available for frequency domain driven and eigenmode simulations.",
           "additionalItems": false,
           "items": {
             "$ref": "#/$defs/WavePort"

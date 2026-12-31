@@ -140,7 +140,7 @@ void GetEssentialTrueDofs(mfem::ParFiniteElementSpace &port_nd_fespace,
 
 std::complex<double> Normalize(const GridFunction &S0t, GridFunction &E0t,
                                GridFunction &E0n, mfem::LinearForm &sr,
-                               mfem::LinearForm &si)
+                               mfem::LinearForm &si, bool allow_reaction)
 {
   // Normalize grid functions to unit power overlap, |∫ (E x H⋆) ⋅ n dS| = 1, over the port
   // surface (+n is the outward mesh normal), and a chosen phase and polarization direction.
@@ -153,7 +153,10 @@ std::complex<double> Normalize(const GridFunction &S0t, GridFunction &E0t,
   // lossy mode, whose complex power has a phase. The n x H coefficients are updated
   // implicitly as they only store references to the Et, En grid functions. We choose a
   // (rather arbitrary) sign constraint to at least make results for the same port
-  // consistent between frequencies/meshes.
+  // consistent between frequencies/meshes. With allow_reaction, the larger one of the power
+  // overlap and the reaction is unity: the modes below cutoff of an inhomogeneous
+  // cross-section can include complex modes (OutgoingSign), whose power is small, or
+  // without losses zero up to the error of the mode solve, while their reaction is not.
 
   // |E x H⋆| ⋅ n = |E ⋅ (-n x H⋆)| and (E x H) ⋅ n = -E ⋅ (n x H): with the power P = -sᴴe
   // and the reaction R = sᵀe, scale such that |scale|² |P| = 1 and scale² R < 0. This also
@@ -164,9 +167,10 @@ std::complex<double> Normalize(const GridFunction &S0t, GridFunction &E0t,
       {-(sr * E0t.Real()) - (si * E0t.Imag()), -(sr * E0t.Imag()) + (si * E0t.Real())},
       {(sr * E0t.Real()) - (si * E0t.Imag()), (sr * E0t.Imag()) + (si * E0t.Real())}};
   Mpi::GlobalSum(3, dot, S0t.ParFESpace()->GetComm());
-  MFEM_VERIFY(std::abs(dot[1]) > 0.0,
-              "Wave port mode with zero power cannot be normalized!");
-  std::complex<double> scale = 1.0 / std::sqrt(std::abs(dot[1]));
+  const double norm =
+      allow_reaction ? std::max(std::abs(dot[1]), std::abs(dot[2])) : std::abs(dot[1]);
+  MFEM_VERIFY(norm > 0.0, "Wave port mode with zero power cannot be normalized!");
+  std::complex<double> scale = 1.0 / std::sqrt(norm);
   if (std::abs(dot[2]) > 0.0)
   {
     scale *= std::sqrt(-std::abs(dot[2]) / dot[2]);
@@ -186,6 +190,35 @@ std::complex<double> Normalize(const GridFunction &S0t, GridFunction &E0t,
   // E0n.Real().ExchangeFaceNbrData();
   // E0n.Imag().ExchangeFaceNbrData();
   return scale;
+}
+
+// The pairing sᵀE of the forms s = sr + i si on a port with a field, over all processes.
+std::complex<double> PairForms(const mfem::LinearForm &sr, const mfem::LinearForm &si,
+                               const GridFunction &E)
+{
+  std::complex<double> dot = {(sr * E.Real()) - (si * E.Imag()),
+                              (sr * E.Imag()) + (si * E.Real())};
+  Mpi::GlobalSum(1, &dot, E.ParFESpace()->GetComm());
+  return dot;
+}
+
+// The sign of the root kₙ of kₙ² for which a mode is outgoing, 1 for the given root (see
+// mode_assembly::PropagationConstant) or -1 for the other one, from its power overlap P and
+// its reaction R for the given root. An outgoing mode carries power outward, or decays if
+// it carries none. The given root is the other one for two kinds of modes of an
+// inhomogeneous cross-section:
+//  - A backward wave, which carries its power against its phase velocity. The two fields
+//    of a mode without losses are real, and P = -|R| for the wrong root.
+//  - One mode of each pair of complex modes, which has kₙ² and its conjugate, with
+//    Re{kₙ²} > 0. Without losses, P = 0, and the outgoing modes have kₙ and -kₙ⋆, which
+//    both decay.
+// A mode which grows because of a gain in the cross-section has P close to |R|.
+double OutgoingSign(std::complex<double> kn, std::complex<double> P, std::complex<double> R)
+{
+  const double power = P.real() / std::max(std::abs(P), std::abs(R));
+  const bool backward = power < -0.5 && std::abs(kn.imag()) < 0.1 * std::abs(kn.real());
+  const bool growing = power < 0.1 && kn.imag() > 1.0e-6 * std::abs(kn);
+  return (backward || growing) ? -1.0 : 1.0;
 }
 
 // Helper for BdrSubmeshEVectorCoefficient and BdrSubmeshHVectorCoefficient.
@@ -805,6 +838,59 @@ AssembleReaction(const GridFunction &Et, const GridFunction &En,
   return R;
 }
 
+// The subspace dimension for the mode solver of a wave port. The default grows with the
+// mode index, but the solver finds the modes of a wave port one at a time. With the default
+// for a single mode, it finds the same modes before that of this port as the wave ports for
+// these modes do.
+int GetModeSubspaceSize(const config::WavePortData &data)
+{
+  const bool default_size =
+      (data.max_size == std::max(2 * data.mode_idx, data.mode_idx + 15));
+  return default_size ? 16 : data.max_size;
+}
+
+// Whether two wave ports have an attribute in common (the attributes are sorted).
+bool HasCommonAttribute(const config::WavePortData &a, const config::WavePortData &b)
+{
+  return std::ranges::any_of(a.attributes, [&](int attr)
+                             { return std::ranges::binary_search(b.attributes, attr); });
+}
+
+// Whether two wave ports are active on the same port face, which has one mode solve for
+// both.
+bool ShareFace(const config::WavePortData &a, const config::WavePortData &b)
+{
+  return a.active && b.active && a.attributes == b.attributes;
+}
+
+// Check two active wave ports with an attribute in common.
+void CheckSharedFace(int idx_a, const config::WavePortData &a, int idx_b,
+                     const config::WavePortData &b, ProblemType problem_type,
+                     const config::DrivenSolverData &driven)
+{
+  const auto ports = fmt::format("Wave ports {:d} and {:d}", idx_a, idx_b);
+  MFEM_VERIFY(a.attributes == b.attributes,
+              ports << " have only some of their attributes in common: active wave ports "
+                       "can share either all of them or none!");
+  MFEM_VERIFY(a.mode_idx != b.mode_idx,
+              ports << " have the same \"Attributes\" and the same \"Mode\"!");
+  MFEM_VERIFY(
+      a.target == b.target && a.eigen_solver == b.eigen_solver &&
+          a.ksp_max_its == b.ksp_max_its && a.ksp_tol == b.ksp_tol &&
+          a.complex_coarse_solve == b.complex_coarse_solve && a.eig_tol == b.eig_tol &&
+          (a.max_size == b.max_size || GetModeSubspaceSize(a) == GetModeSubspaceSize(b)) &&
+          a.verbose == b.verbose,
+      ports << " have the same \"Attributes\", and so one mode solve, but "
+               "different settings for it (\"Target\", \"SolverType\", \"MaxIts\", "
+               "\"KSPTol\", \"ComplexCoarseSolve\", \"EigenTol\", \"MaxSize\", or "
+               "\"Verbose\")!");
+  MFEM_VERIFY(problem_type == ProblemType::DRIVEN && driven.adaptive_tol <= 0.0,
+              ports << " have the same \"Attributes\": several active wave ports with the "
+                       "same attributes are only available for driven simulations with a "
+                       "uniform frequency sweep, not for adaptive sweeps, circuit "
+                       "synthesis, or eigenmode simulations!");
+}
+
 // Restricted modal n×H coefficient, with or without the ∇ₜEₙ gradient term.
 template <ValueType Type>
 std::unique_ptr<mfem::VectorCoefficient>
@@ -835,10 +921,10 @@ WavePortData::WavePortData(const config::WavePortData &data,
                            const MaterialOperator &mat_op,
                            mfem::ParFiniteElementSpace &nd_fespace,
                            mfem::ParFiniteElementSpace &h1_fespace,
-                           const mfem::Array<int> &dbc_attr)
+                           const mfem::Array<int> &dbc_attr, int num_modes)
   : mat_op(mat_op), excitation(data.excitation), active(data.active),
     include_in_synthesis(data.include_in_synthesis), port_linear(linear),
-    port_eig_tol(data.eig_tol)
+    port_eig_tol(data.eig_tol), num_modes(num_modes)
 {
   port_linear.max_it = data.ksp_max_its;
   port_linear.tol = data.ksp_tol;
@@ -1024,17 +1110,11 @@ WavePortData::WavePortData(const config::WavePortData &data,
   // Configure the boundary mode solver. Matrix assembly is MPI-collective on the FE space
   // communicator (all processes), so the config + construction must happen on all
   // processes. The solver_comm (port_comm) restricts solver setup to port processes only.
-  {
-    // The default subspace grows with the mode index, but the solver finds the modes of a
-    // wave port one at a time. With the default for a single mode, it finds the same modes
-    // before that of this port as the wave ports for these modes do.
-    const bool default_size = (data.max_size == std::max(2 * mode_idx, mode_idx + 15));
-    mode_solver = std::make_unique<ModeEigenSolver>(
-        *port_mat_op, &port_normal, *port_surface_terms, *port_nd_fespace, *port_h1_fespace,
-        port_dbc_tdof_list, mode_idx, default_size ? 16 : data.max_size, port_eig_tol,
-        EigenvalueSolver::WhichType::LARGEST_MAGNITUDE, port_linear, data.eigen_solver,
-        data.verbose, port_comm);
-  }
+  mode_solver = std::make_unique<ModeEigenSolver>(
+      *port_mat_op, &port_normal, *port_surface_terms, *port_nd_fespace, *port_h1_fespace,
+      port_dbc_tdof_list, num_modes, GetModeSubspaceSize(data), port_eig_tol,
+      EigenvalueSolver::WhichType::LARGEST_MAGNITUDE, port_linear, data.eigen_solver,
+      data.verbose, port_comm);
 
   // Configure port mode sign convention: 1ᵀ Re{-n x H} >= 0 on the "upper-right quadrant"
   // of the wave port boundary, in order to deal with symmetry effectively. The user can
@@ -1082,10 +1162,58 @@ WavePortData::WavePortData(const config::WavePortData &data,
       }
     };
     mfem::VectorFunctionCoefficient tfunc(dim, TDirection);
-    port_S0t = std::make_unique<GridFunction>(*port_nd_fespace);
+    port_S0t = std::make_shared<GridFunction>(*port_nd_fespace);
     port_S0t->Real().ProjectCoefficient(tfunc);
   }
 
+  SetUpPolarity(data);
+}
+
+WavePortData::WavePortData(const config::WavePortData &data, WavePortData &lower_port)
+  : mat_op(lower_port.mat_op), mode_idx(data.mode_idx), d_offset(data.d_offset),
+    excitation(data.excitation), active(data.active),
+    include_in_synthesis(data.include_in_synthesis), kn0(0.0), omega0(0.0),
+    port_normal(lower_port.port_normal),
+    second_order_farfield_edges(lower_port.second_order_farfield_edges),
+    farfield_edges(lower_port.farfield_edges), attr_list(lower_port.attr_list),
+    attr_marker(lower_port.attr_marker), port_mesh(lower_port.port_mesh),
+    port_nd_fec(lower_port.port_nd_fec), port_h1_fec(lower_port.port_h1_fec),
+    port_nd_fespace(lower_port.port_nd_fespace),
+    port_h1_fespace(lower_port.port_h1_fespace),
+    port_nd_transfer(lower_port.port_nd_transfer),
+    submesh_parent_elems(lower_port.submesh_parent_elems),
+    port_dbc_tdof_list(lower_port.port_dbc_tdof_list), n_target_sq(lower_port.n_target_sq),
+    has_target(lower_port.has_target), port_linear(lower_port.port_linear),
+    port_eig_tol(lower_port.port_eig_tol), lower_ports(lower_port.lower_ports),
+    num_modes(lower_port.num_modes), port_comm(lower_port.port_comm),
+    port_root(lower_port.port_root), port_S0t(lower_port.port_S0t)
+{
+  lower_ports.push_back(&lower_port);
+  port_E0t = std::make_unique<GridFunction>(*port_nd_fespace, true);
+  port_E0n = std::make_unique<GridFunction>(*port_h1_fespace, true);
+  port_E0t_orth = std::make_unique<GridFunction>(*port_nd_fespace, true);
+  port_E = std::make_unique<GridFunction>(*port_nd_fespace, true);
+  e0.SetSize(port_nd_fespace->GetTrueVSize() + port_h1_fespace->GetTrueVSize());
+  e0.UseDevice(true);
+  SetUpPolarity(data);
+}
+
+WavePortData::~WavePortData()
+{
+  // Free the solver before the communicator on which it is based. Only the first wave port
+  // on a port face has them.
+  if (mode_solver)
+  {
+    mode_solver.reset();
+    if (port_comm != MPI_COMM_NULL)
+    {
+      MPI_Comm_free(&port_comm);
+    }
+  }
+}
+
+void WavePortData::SetUpPolarity(const config::WavePortData &data)
+{
   // Store voltage path coordinates if provided.
   // Coordinates are already nondimensionalized in IoData::NondimensionalizeInputs.
   if (data.voltage_path.size() >= 2)
@@ -1107,16 +1235,6 @@ WavePortData::WavePortData(const config::WavePortData &data,
   // Store polarity attributes [high, low]. The config parser enforces that this is
   // mutually exclusive with VoltagePath, and zero means "not set".
   polarity_attributes = data.polarity_attributes;
-}
-
-WavePortData::~WavePortData()
-{
-  // Free the solver before the communicator on which it is based.
-  mode_solver.reset();
-  if (port_comm != MPI_COMM_NULL)
-  {
-    MPI_Comm_free(&port_comm);
-  }
 }
 
 void WavePortData::SetSynthesisEigTol(double eig_tol, double ksp_tol)
@@ -1215,20 +1333,37 @@ void WavePortData::Initialize(double omega)
     return;
   }
 
+  // The lower wave ports on the port face have their modes first. The solve of the first
+  // one, which is reused at the same frequency, finds the mode of this port too.
+  for (auto *port : lower_ports)
+  {
+    port->Initialize(omega);
+  }
+
   // Solve the generalized eigenvalue problem for the desired wave port mode using the
   // ModeEigenSolver. Frequency-independent matrices were assembled in the constructor.
-  const double sigma = ModeShift(omega);
+  auto &first = FirstPort();
+  const double sigma = first.ModeShift(omega);
   std::complex<double> lambda;
   {
     BlockTimer bt(Timer::WAVE_PORT_SOLVE);
     const bool has_solver = (port_comm != MPI_COMM_NULL);
-    auto result = mode_solver->Solve(omega, sigma, /*last_mode_only=*/true);
-    UpdateFailure();
+    if (IsFirstOnFace())
+    {
+      const auto result =
+          mode_solver->Solve(omega, sigma, /*last_mode_only=*/!IsOnSharedFace());
+      num_converged = result.num_converged;
+      UpdateFailure();
+    }
+    else
+    {
+      failure = first.failure;
+    }
     if (has_solver)
     {
-      MFEM_VERIFY(result.num_converged >= mode_idx,
+      MFEM_VERIFY(first.num_converged >= mode_idx,
                   "Wave port eigensolver did not converge!");
-      lambda = mode_solver->GetEigenvalue(mode_idx - 1);
+      lambda = GetModeSolver().GetEigenvalue(mode_idx - 1);
     }
     Mpi::Broadcast(1, &lambda, port_root, port_mesh->GetComm());
   }
@@ -1247,9 +1382,12 @@ void WavePortData::Initialize(double omega)
     BlockTimer bt(Timer::WAVE_PORT_FIELD);
     if (port_comm != MPI_COMM_NULL)
     {
-      mode_solver->GetEigenvector(mode_idx - 1, e0);
+      GetModeSolver().GetEigenvector(mode_idx - 1, e0);
     }
-    WarnNonPassiveFarfield(kn0, omega);
+    if (!IsOnSharedFace())
+    {
+      WarnNonPassiveFarfield(kn0, omega);  // Otherwise with the outgoing root, below
+    }
     WarnRoundoff(kn0, omega);
     if (port_comm != MPI_COMM_NULL)
     {
@@ -1303,7 +1441,13 @@ void WavePortData::Initialize(double omega)
     // as well.
     AssembleModeForms(*port_E0t, *port_E0n, mat_op, port_submesh, kn0, omega0, *port_sr,
                       *port_si, *port_sr_scalar, *port_si_scalar);
-    const auto scale = Normalize(*port_S0t, *port_E0t, *port_E0n, *port_sr, *port_si);
+    kn_mass = IsFirstOnFace() ? kn0 : first.kn_mass;
+    if (IsOnSharedFace())
+    {
+      SetOutgoing();
+    }
+    const auto scale = Normalize(*port_S0t, *port_E0t, *port_E0n, *port_sr, *port_si,
+                                 /*allow_reaction=*/IsOnSharedFace());
     ComplexVector::AXPBY(scale, *port_sr_scalar, *port_si_scalar, 0.0, *port_sr_scalar,
                          *port_si_scalar);
 
@@ -1362,21 +1506,105 @@ void WavePortData::Initialize(double omega)
     // dropped), scaling the W_scalar term that cancels the local boundary mass's modal
     // action so the correction W_full − W_scalar adds only the ∇ₜEₙ contribution. Uses the
     // normalized, sign-fixed forms and mode field so it is consistent with modal_reaction.
-    modal_reaction_scalar = {
-        (*port_sr_scalar) * port_E0t->Real() - (*port_si_scalar) * port_E0t->Imag(),
-        (*port_sr_scalar) * port_E0t->Imag() + (*port_si_scalar) * port_E0t->Real()};
-    Mpi::GlobalSum(1, &modal_reaction_scalar, port_nd_fespace->GetComm());
+    if (!IsFirstOnFace() || kn_mass != kn0)
+    {
+      SetUpScalarForms();
+    }
+    modal_reaction_scalar = PairForms(*port_sr_scalar, *port_si_scalar, GetScalarField());
 
     // The integrals above are those of the mode itself. From here on, the forms project the
     // solution, which is the envelope of the field with a Floquet wave vector. Those of the
     // mode as a source of it are assembled when they are needed (LocalModePairing).
     if (floquet_phase)
     {
-      AssembleModeForms(*port_E0t, *port_E0n, mat_op, port_submesh, kn0, omega0, *port_sr,
-                        *port_si, *port_sr_scalar, *port_si_scalar,
-                        floquet_phase.GetWave(omega0, -1));
+      AssembleForms(floquet_phase.GetWave(omega0, -1), *port_sr, *port_si, *port_sr_scalar,
+                    *port_si_scalar);
       port_ur.reset();
     }
+  }
+}
+
+void WavePortData::SetOutgoing()
+{
+  // The power overlap P = -sᴴe and the reaction R = sᵀe of the mode, as in Normalize.
+  const auto R = PairForms(*port_sr, *port_si, *port_E0t);
+  std::complex<double> P = {
+      -((*port_sr) * port_E0t->Real()) - ((*port_si) * port_E0t->Imag()),
+      -((*port_sr) * port_E0t->Imag()) + ((*port_si) * port_E0t->Real())};
+  Mpi::GlobalSum(1, &P, port_nd_fespace->GetComm());
+  if (OutgoingSign(kn0, P, R) < 0.0)
+  {
+    // The other root changes the sign of Eₙ and of n×H.
+    kn0 = -kn0;
+    port_E0n->Real() *= -1.0;
+    port_E0n->Imag() *= -1.0;
+    for (auto *lf : {&port_sr, &port_si, &port_sr_scalar, &port_si_scalar})
+    {
+      **lf *= -1.0;
+    }
+    if (IsFirstOnFace())
+    {
+      kn_mass = -std::conj(kn0);
+    }
+  }
+  if (second_order_farfield_edges)
+  {
+    // This check needs the raw eigenvector, of which e0 has the physical field by now.
+    if (port_comm != MPI_COMM_NULL)
+    {
+      GetModeSolver().GetEigenvector(mode_idx - 1, e0);
+    }
+    WarnNonPassiveFarfield(kn0, omega0);
+  }
+}
+
+void WavePortData::SetUpScalarForms()
+{
+  // The port face has one local boundary mass i k M, with k = kn_mass. The modal correction
+  // subtracts its action on the span of the tangential fields e of all modes. This takes
+  // one term i k M u uᵀ M / (uᵀ M u) for each wave port if their fields u are orthogonal
+  // under M. The fields e are not, unless the cross-section is homogeneous, so u is e
+  // without its projections on the fields u of the lower wave ports. The products with M
+  // come from the scalar-admittance forms with this k, s = -(k/ω) M e.
+  const auto &port_submesh = static_cast<const mfem::ParSubMesh &>(port_mesh->Get());
+  mfem::LinearForm sr(&port_nd_fespace->Get()), si(&port_nd_fespace->Get());
+  AssembleModeForms(*port_E0t, *port_E0n, mat_op, port_submesh, kn_mass, omega0, sr, si,
+                    *port_sr_scalar, *port_si_scalar);
+  if (IsFirstOnFace())
+  {
+    return;
+  }
+  port_E0t_orth->Real() = port_E0t->Real();
+  port_E0t_orth->Imag() = port_E0t->Imag();
+  for (const auto *port : lower_ports)
+  {
+    if (!(std::abs(port->modal_reaction_scalar) > 0.0))
+    {
+      // GetModalCorrectionTerms skips the terms of this wave port too.
+      continue;
+    }
+    const auto &u = port->GetScalarField();
+    const auto dot = PairForms(*port_sr_scalar, *port_si_scalar, u);
+    ComplexVector::AXPBY(-dot / port->modal_reaction_scalar, u.Real(), u.Imag(), 1.0,
+                         port_E0t_orth->Real(), port_E0t_orth->Imag());
+  }
+  AssembleModeForms(*port_E0t_orth, *port_E0n, mat_op, port_submesh, kn_mass, omega0, sr,
+                    si, *port_sr_scalar, *port_si_scalar);
+}
+
+void WavePortData::AssembleForms(const FloquetPhase::Wave &wave, mfem::LinearForm &sr,
+                                 mfem::LinearForm &si, mfem::LinearForm &sr_scalar,
+                                 mfem::LinearForm &si_scalar) const
+{
+  const auto &port_submesh = static_cast<const mfem::ParSubMesh &>(port_mesh->Get());
+  AssembleModeForms(*port_E0t, *port_E0n, mat_op, port_submesh, kn0, omega0, sr, si,
+                    sr_scalar, si_scalar, wave);
+  if (!IsFirstOnFace() || kn_mass != kn0)
+  {
+    // The full forms of this field are not used.
+    mfem::LinearForm tr(sr.FESpace()), ti(sr.FESpace());
+    AssembleModeForms(GetScalarField(), *port_E0n, mat_op, port_submesh, kn_mass, omega0,
+                      tr, ti, sr_scalar, si_scalar, wave);
   }
 }
 
@@ -1470,6 +1698,8 @@ WavePortData::ModeSolve WavePortData::SolveComplexMode(std::complex<double> omeg
   {
     return mode_cache;
   }
+  MFEM_VERIFY(!IsOnSharedFace(), "Several active wave ports with the same attributes are "
+                                 "not available at complex frequencies!");
   const double sigma = ModeShift(omega);
   const bool has_solver = (port_comm != MPI_COMM_NULL);
   const auto result = mode_solver->Solve(omega, sigma);
@@ -1513,8 +1743,9 @@ WavePortData::ModeSolve WavePortData::SolveComplexMode(std::complex<double> omeg
 void WavePortData::WarnEvanescent(std::complex<double> kn, std::complex<double> omega)
 {
   // The port is below cutoff, or "Mode" or "Target" selects a mode other than the intended
-  // one. kₙ is the same on all ranks.
-  if (warned_evanescent || std::real(kn * kn) >= 0.0)
+  // one. A port face with several wave ports has the higher ones for modes below cutoff
+  // too. kₙ is the same on all ranks.
+  if (warned_evanescent || std::real(kn * kn) >= 0.0 || !IsFirstOnFace())
   {
     return;
   }
@@ -1534,7 +1765,7 @@ void WavePortData::WarnRoundoff(std::complex<double> kn, double omega)
   {
     return;
   }
-  const double error = mode_solver->EstimateRoundoffError(e0);
+  const double error = GetModeSolver().EstimateRoundoffError(e0);
   if (error <= ModeEigenSolver::ROUNDOFF_ERROR_WARNING)
   {
     return;
@@ -1553,7 +1784,8 @@ void WavePortData::WarnNonPassiveFarfield(std::complex<double> kn, double omega)
 {
   // kₙ is the same on all ranks, and the check is collective on the FE space communicator
   // (e0 is empty on the ranks without true port dofs).
-  if (warned_non_passive_farfield || !mode_solver->IsAffectedByNonPassiveFarfield(kn, e0))
+  if (warned_non_passive_farfield ||
+      !GetModeSolver().IsAffectedByNonPassiveFarfield(kn, e0))
   {
     return;
   }
@@ -1599,8 +1831,9 @@ WavePortData::GetModeExcitationCoefficientReal(bool include_gradient, int phase_
 {
   const auto &port_submesh = static_cast<const mfem::ParSubMesh &>(port_mesh->Get());
   return MakeModeHCoefficient<ValueType::REAL>(
-      include_gradient, attr_list, *port_E0t, *port_E0n, mat_op, port_submesh,
-      submesh_parent_elems, kn0, omega0, floquet_phase.GetWave(omega0, phase_sign));
+      include_gradient, attr_list, include_gradient ? *port_E0t : GetScalarField(),
+      *port_E0n, mat_op, port_submesh, submesh_parent_elems,
+      include_gradient ? kn0 : kn_mass, omega0, floquet_phase.GetWave(omega0, phase_sign));
 }
 
 std::unique_ptr<mfem::VectorCoefficient>
@@ -1608,8 +1841,9 @@ WavePortData::GetModeExcitationCoefficientImag(bool include_gradient, int phase_
 {
   const auto &port_submesh = static_cast<const mfem::ParSubMesh &>(port_mesh->Get());
   return MakeModeHCoefficient<ValueType::IMAG>(
-      include_gradient, attr_list, *port_E0t, *port_E0n, mat_op, port_submesh,
-      submesh_parent_elems, kn0, omega0, floquet_phase.GetWave(omega0, phase_sign));
+      include_gradient, attr_list, include_gradient ? *port_E0t : GetScalarField(),
+      *port_E0n, mat_op, port_submesh, submesh_parent_elems,
+      include_gradient ? kn0 : kn_mass, omega0, floquet_phase.GetWave(omega0, phase_sign));
 }
 
 std::unique_ptr<mfem::LinearFormIntegrator>
@@ -1802,10 +2036,8 @@ WavePortData::ModePairing WavePortData::LocalModePairing(const mfem::Vector &e_p
       {
         *lf = std::make_unique<mfem::LinearForm>(&port_nd_fespace->Get());
       }
-      AssembleModeForms(*port_E0t, *port_E0n, mat_op,
-                        static_cast<const mfem::ParSubMesh &>(port_mesh->Get()), kn0,
-                        omega0, *port_ur, *port_ui, *port_ur_scalar, *port_ui_scalar,
-                        floquet_phase.GetWave(omega0));
+      AssembleForms(floquet_phase.GetWave(omega0), *port_ur, *port_ui, *port_ur_scalar,
+                    *port_ui_scalar);
     }
     return {{dot(*port_ur), dot(*port_ui)}, {dot(*port_ur_scalar), dot(*port_ui_scalar)}};
   }
@@ -2029,9 +2261,8 @@ void WavePortOperator::SetUpBoundaryProperties(const config::BoundaryData &bound
   int bdr_attr_max = mesh.bdr_attributes.Size() ? mesh.bdr_attributes.Max() : 0;
   if (!boundaries.waveport.empty())
   {
-    mfem::Array<int> bdr_attr_marker(bdr_attr_max), port_marker(bdr_attr_max);
+    mfem::Array<int> bdr_attr_marker(bdr_attr_max);
     bdr_attr_marker = 0;
-    port_marker = 0;
     for (auto attr : mesh.bdr_attributes)
     {
       bdr_attr_marker[attr - 1] = 1;
@@ -2045,9 +2276,15 @@ void WavePortOperator::SetUpBoundaryProperties(const config::BoundaryData &bound
                     "boundaries in the mesh!");
         MFEM_VERIFY(bdr_attr_marker[attr - 1],
                     "Unknown port boundary attribute " << attr << "!");
-        MFEM_VERIFY(!data.active || !port_marker[attr - 1],
-                    "Boundary attribute is assigned to more than one wave port!");
-        port_marker[attr - 1] = 1;
+      }
+      // Several active wave ports can share a port face. Inactive ones only measure.
+      for (const auto &[other_idx, other_data] : boundaries.waveport)
+      {
+        if (other_idx < idx && data.active && other_data.active &&
+            HasCommonAttribute(data, other_data))
+        {
+          CheckSharedFace(other_idx, other_data, idx, data, problem_type, solver.driven);
+        }
       }
     }
   }
@@ -2081,9 +2318,24 @@ void WavePortOperator::SetUpBoundaryProperties(const config::BoundaryData &bound
   dbc_bcs.Sort();
   dbc_bcs.Unique();
 
-  // Set up wave port data structures.
+  // Set up wave port data structures, all active wave ports on a port face with the one for
+  // the lowest mode.
   for (const auto &[idx, data] : boundaries.waveport)
   {
+    // The mode and the index of each wave port on the port face, in the order of the modes.
+    std::vector<std::pair<int, int>> face_ports = {{data.mode_idx, idx}};
+    for (const auto &[other_idx, other_data] : boundaries.waveport)
+    {
+      if (other_idx != idx && ShareFace(data, other_data))
+      {
+        face_ports.emplace_back(other_data.mode_idx, other_idx);
+      }
+    }
+    std::ranges::sort(face_ports);
+    if (face_ports.front().second != idx)
+    {
+      continue;
+    }
     mfem::Array<int> port_dbc_bcs(dbc_bcs);
     for (const auto &[other_idx, other_data] : boundaries.waveport)
     {
@@ -2102,8 +2354,17 @@ void WavePortOperator::SetUpBoundaryProperties(const config::BoundaryData &bound
     }
     port_dbc_bcs.Sort();
     port_dbc_bcs.Unique();
-    ports.try_emplace(idx, data, boundaries, domains, problem_type, solver.linear, units,
-                      mat_op, nd_fespace, h1_fespace, port_dbc_bcs);
+    auto *port = &ports
+                      .try_emplace(idx, data, boundaries, domains, problem_type,
+                                   solver.linear, units, mat_op, nd_fespace, h1_fespace,
+                                   port_dbc_bcs, face_ports.back().first)
+                      .first->second;
+    for (std::size_t i = 1; i < face_ports.size(); i++)
+    {
+      const int next_idx = face_ports[i].second;
+      port = &ports.try_emplace(next_idx, boundaries.waveport.at(next_idx), *port)
+                  .first->second;
+    }
   }
   if (mat_op.HasWaveVector() && !ports.empty())
   {
@@ -2264,7 +2525,7 @@ mfem::Array<int> WavePortOperator::GetAttrList() const
   mfem::Array<int> attr_list;
   for (const auto &[idx, data] : ports)
   {
-    if (!data.active)
+    if (!data.active || !data.IsFirstOnFace())
     {
       continue;
     }
@@ -2331,15 +2592,18 @@ void WavePortOperator::AddExtraSystemBdrCoefficients(double omega,
   // impedance, or lossy dielectric port cross-sections): i·(β + iα) = −α + iβ puts the
   // line attenuation −α·M on the real part (fbr) and the propagating term β·M on the
   // imaginary part (fbi), as in the complex-ω overload below.
+  //
+  // The wave ports on one port face share its boundary mass, with the k_n of the first one.
+  // The others have their k_n in the modal correction only.
   Initialize(omega);
   for (const auto &[idx, data] : ports)
   {
-    if (!data.active)
+    if (!data.active || !data.IsFirstOnFace())
     {
       continue;
     }
-    AddBoundaryMassBdrCoefficients(idx, fbr, -data.kn0.imag());
-    AddBoundaryMassBdrCoefficients(idx, fbi, data.kn0.real());
+    AddBoundaryMassBdrCoefficients(idx, fbr, -data.kn_mass.imag());
+    AddBoundaryMassBdrCoefficients(idx, fbi, data.kn_mass.real());
   }
 }
 
@@ -2608,7 +2872,9 @@ WavePortOperator::GetModalCorrectionTerms(double omega, FiniteElementSpace &nd_f
     // e_mode), the port sees the full modal n×H on its own mode: a matched port satisfies
     // (i·k_n·M + W_port) e_mode = −iω·s_full, consistent with the −2iω·s_full excitation.
     // For a TEM mode s_full=s_scalar and R_full=R_scalar, so W_port ≡ 0 (baseline
-    // preserved).
+    // preserved). For several wave ports on one port face, the terms W_scalar together
+    // cancel the action of the one local mass on all of their modes
+    // (WavePortData::SetUpScalarForms).
     auto cr = data.GetModeExcitationCoefficientReal(/*include_gradient=*/true);
     auto ci = data.GetModeExcitationCoefficientImag(/*include_gradient=*/true);
     terms.push_back({AssembleNxHVector(nd_fespace, nd_dbc_tdof_list, data.GetAttrMarker(),

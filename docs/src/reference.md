@@ -432,6 +432,14 @@ the port boundary, the propagation constant ``k_{n,m}`` is complex, and its imag
 part (the attenuation of the port mode) is kept in the boundary condition and in the incident field,
 so that the port is matched to its own mode.
 
+Several wave ports on the same port face are matched to all of their modes. The coefficient
+``\gamma`` then has the propagation constant of the lowest of these modes. For the transverse
+fields ``\bm{e}_m`` of all of them, and their combinations, terms of low rank replace the action
+of ``\gamma`` by that of the modes, each with its own propagation constant and its longitudinal
+field. Modes without a wave port are absorbed approximately, by ``\gamma``. Each of the listed
+modes has the root of ``k_{n,m}^2`` for which it carries power out of the model, or decays in this
+direction if it carries none. For a backward wave, ``\text{Re}\{k_{n,m}\}`` is negative.
+
 For an anisotropic permeability, the in-plane magnetic field of a mode, ``\bm{H}_t``, comes
 from the in-plane part of the curl of its electric field,
 ``(\nabla\times\bm{E})_t = -\hat{\bm{n}}\times(\nabla_t E_n + ik_n\bm{E}_t)``, which is
@@ -462,7 +470,9 @@ R^{inc} = \frac{1}{2}\int_\Gamma (\bm{E}^{inc}\times\bm{H}^{inc})\cdot\bm{n}\,dS
 
 is real and positive. For a lossless propagating mode, ``R^{inc} = P^{inc} = 1~\mathrm{W}``. For a
 lossy mode, the complex power ``P^{inc}`` has a phase, and ``R^{inc}`` is close to, but not exactly,
-unity.
+unity. The modes of several wave ports on one port face are normalized to the larger one of
+``\vert P^{inc} \vert`` and ``\vert R^{inc} \vert``: an inhomogeneous cross-section can have pairs of
+complex modes below cutoff, which carry no power without losses, and little with small ones.
 
 For more information on the implementation of numeric wave ports, see [[3]](#References).
 

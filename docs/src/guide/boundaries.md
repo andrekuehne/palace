@@ -692,6 +692,42 @@ for implementation details.
     cross-section with several modes, set
     [`"Target"`](../config/reference.md#config-boundaries-waveport-target) to an estimate
     of the effective index of the desired mode.
+
+    Several wave ports can share a port face, each for another mode, for example for the two
+    polarizations of a feed, or to cut a model at a waveguide close to an obstacle, whose
+    fields below cutoff still reach the cut. Each mode has a wave port of its own, with the
+    same `"Attributes"` as the others:
+
+    ```json
+    "WavePort":
+    [
+      { "Index": 1, "Attributes": [2], "Mode": 1, "Excitation": 1 },
+      { "Index": 2, "Attributes": [2], "Mode": 2, "Excitation": 2 },
+      { "Index": 3, "Attributes": [2], "Mode": 3 }
+    ]
+    ```
+
+    The port face is matched to each of these modes, also to those below cutoff, and each of
+    them has its own excitation and S-parameters. Modes without a wave port are only absorbed
+    approximately, as by a single wave port, so list every mode which reaches the port face
+    with a relevant amplitude. Some notes:
+
+      + The active wave ports on a port face have the same `"Attributes"`, a different
+        `"Mode"`, and the same options of the mode solver (`"Target"`, `"SolverType"`,
+        `"MaxIts"`, `"KSPTol"`, `"ComplexCoarseSolve"`, `"EigenTol"`, `"MaxSize"`, and
+        `"Verbose"`), since all of their modes come from one solve.
+      + They are available for driven simulations with a uniform frequency sweep, and not for
+        adaptive frequency sweeps, circuit synthesis, or eigenmode simulations.
+      + Modes with the same propagation constant, such as the two TE11 modes of a circular
+        waveguide, are orthogonal to each other, but their directions are arbitrary: they can
+        differ between two port faces and between frequencies.
+      + A mode below cutoff carries no power on its own, so the S-parameters from and to it
+        can exceed one.
+      + The modes below cutoff of a partly filled waveguide can include pairs of complex
+        modes, with the propagation constants ``k_n`` and ``-k_n^*``. List both modes of such a
+        pair or none, since a port face with one of them does not conserve power. The modes
+        are ranked at each frequency separately, so their `"Mode"` can change within a sweep.
+
     The driven wave port boundary condition models a lossless port line: for a lossy line,
     the reflection coefficient of a matched port is of the order of the ratio of the
     attenuation to the phase constant.
