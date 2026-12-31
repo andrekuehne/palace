@@ -165,12 +165,6 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
 
 #### Bug Fixes
 
-  - Fixed the geometric multigrid preconditioner with a Floquet wave vector up to √2 times
-    the wavenumber, which converged slowly at oblique incidence and often not at all beyond
-    45°: the auxiliary space operators of its smoothers included the Floquet mass term,
-    which the curl of the field cancels for gradients. An empty cell at order 3 and 60°
-    takes 13 iterations, and did not converge in 200 before. Models with a
-    frequency-dependent permittivity do not benefit yet.
   - Fixed the current of the voltage-current impedance `Z_VI` (and so `L_VI` and `C_VI`) of
     boundary mode simulations in magnetic materials: the current is now the line integral of
     the in-plane magnetic field `H_t = μ⁻¹ B_t`, instead of `B_t`, which was only correct

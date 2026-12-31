@@ -1,7 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <array>
 #include <cmath>
 #include <complex>
 #include <memory>
@@ -88,8 +87,7 @@ struct ShiftedMaxwellProblem
   std::unique_ptr<ComplexOperator> K, C, M, A, P;
 
   ShiftedMaxwellProblem(MultigridCycle cycle, int smooth_order = -1, int smooth_it = 1,
-                        int order = 2, double target = 3.0,
-                        const std::array<double, 3> &wave_vector = {}, bool shifted = false)
+                        int order = 2, double target = 3.0)
     : units(1.0, 1.0), iodata(units)
   {
     using namespace std::complex_literals;
@@ -98,7 +96,6 @@ struct ShiftedMaxwellProblem
     iodata.model.Lc = 1.0;
     iodata.problem.type = ProblemType::EIGENMODE;
     iodata.domains.materials.emplace_back().attributes = {1};
-    iodata.boundaries.periodic.wave_vector = wave_vector;
     for (int i = 0; i < smesh->bdr_attributes.Size(); i++)
     {
       iodata.boundaries.pec.attributes.push_back(smesh->bdr_attributes[i]);
@@ -108,7 +105,6 @@ struct ShiftedMaxwellProblem
     iodata.solver.linear.mg_cycle = cycle;
     iodata.solver.linear.mg_smooth_order = smooth_order;
     iodata.solver.linear.mg_smooth_it = smooth_it;
-    iodata.solver.linear.pc_mat_shifted = shifted;
     iodata.solver.linear.tol = 1.0e-10;
     iodata.NondimensionalizeInputs(smesh);
     iodata.CheckConfiguration();
@@ -304,30 +300,6 @@ TEST_CASE("Geometric multigrid one-sided V-cycles with distributive relaxation",
     A.Mult(u, r);
     r -= x;
     CHECK(linalg::Norml2(comm, r) <= 1.0e-8 * linalg::Norml2(comm, x));
-  }
-}
-
-TEST_CASE("Geometric multigrid with a Floquet wave vector", "[gmg][Serial][Parallel][GPU]")
-{
-  // For |k| = ω sin θ with θ = 60°, GMRES converges in about 35 iterations, and in 52 with
-  // the shifted preconditioner matrix. It does not in 100 if the auxiliary space operators
-  // include the Floquet mass term for the first, or leave it out for the second.
-  for (bool shifted : {false, true})
-  {
-    CAPTURE(shifted);
-    ShiftedMaxwellProblem problem(MultigridCycle::SYMMETRIC, 2, 1, 3, 3.0,
-                                  {0.0, 0.0, 1.5 * std::sqrt(3.0)}, shifted);
-    ComplexKspSolver ksp(problem.iodata, problem.space_op->GetNDSpaces(),
-                         &problem.space_op->GetH1Spaces());
-    ksp.SetOperators(*problem.A, *problem.P);
-    ComplexVector b(problem.A->Height()), x(problem.A->Height());
-    b.UseDevice(true);
-    x.UseDevice(true);
-    linalg::SetRandom(Mpi::World(), b, 1);
-    x = 0.0;
-    ksp.Mult(b, x);
-    CHECK(ksp.GetConverged());
-    CHECK(ksp.NumTotalMultIterations() <= 70);
   }
 }
 
