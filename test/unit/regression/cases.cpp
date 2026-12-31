@@ -4568,54 +4568,6 @@ TEST_CASE("coaxial_lumped_wave_synth", "[Serial][Parallel][Regression]")
                                   opts);
 }
 
-// The system matrix does not depend on the excitation, so a uniform sweep with a single
-// frequency sets up the linear solver once for all excitations. The S-parameters are those
-// of one simulation per excitation. With a single level, the system matrix is assembled.
-TEST_CASE_METHOD(palace::test::SharedTempDir,
-                 "coaxial_lumped_wave_setup: excitations share the linear solver setup",
-                 "[Serial][Parallel][Regression]")
-{
-  namespace fs = std::filesystem;
-  const auto dir = fs::path(PALACE_TEST_DATA_DIR) / "regression" / "input" / "coaxial";
-  auto config =
-      palace::IoData::ParseAndValidate((dir / "coaxial_lumped_wave.json").string().c_str());
-  config["Model"]["Mesh"] = (dir / config["Model"]["Mesh"].get<std::string>()).string();
-  config["Problem"]["Verbose"] = 0;
-  config["Solver"]["Order"] = 2;
-  config["Solver"]["Linear"]["MGMaxLevels"] = GENERATE(100, 1);
-  config["Solver"]["Driven"] = {{"Samples", {{{"Type", "Point"}, {"Freq", {10.0}}}}}};
-  auto Solve = [&](int lumped_excitation, int wave_excitation)
-  {
-    MPI_Comm comm = palace::Mpi::World();
-    const auto output =
-        temp_dir / (std::to_string(lumped_excitation) + std::to_string(wave_excitation));
-    config["Problem"]["Output"] = output.string();
-    config["Boundaries"]["LumpedPort"][0]["Excitation"] = lumped_excitation;
-    config["Boundaries"]["WavePort"][0]["Excitation"] = wave_excitation;
-    palace::IoData iodata(config, false);
-    palace::MakeOutputFolder(iodata, comm);
-    palace::BlockTimer::Reset();
-    palace::Run(iodata, comm, palace::utils::ConfigureOmp());
-    palace::Mpi::Barrier(comm);
-    CHECK(palace::BlockTimer::GlobalTimer().Counts(palace::Timer::KSP_SETUP) == 1);
-    return palace::TableWithCSVFile((output / "port-S.csv").string(), true).table;
-  };
-  auto both = Solve(1, 2), first = Solve(1, 0), second = Solve(0, 2);
-  // The frequency, then the magnitude and phase of S[1][j] and S[2][j] for each excitation.
-  REQUIRE(both.n_cols() == 9);
-  REQUIRE(first.n_cols() == 5);
-  REQUIRE(second.n_cols() == 5);
-  for (std::size_t c = 1; c < both.n_cols(); c++)
-  {
-    const auto &expected = (c < 5) ? first[c] : second[c - 4];
-    INFO(both[c].header_text);
-    CHECK(both[c].header_text == expected.header_text);
-    CHECK_THAT(both[c].data.at(0),
-               Catch::Matchers::WithinRel(expected.data.at(0), 1.0e-5) ||
-                   Catch::Matchers::WithinAbs(expected.data.at(0), 1.0e-5));
-  }
-}
-
 TEST_CASE_METHOD(
     palace::test::SharedTempDir,
     "coaxial_lumped_pec_synth: lumped-port coupling of the synthesized circuit",

@@ -162,9 +162,6 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
   - Uniform driven frequency sweeps assemble the frequency-independent lumped port and
     surface current excitation once per excitation, on the excited boundary attributes
     only. [PR 1373](https://github.com/awslabs/palace/pull/1373).
-  - Uniform driven frequency sweeps with a single frequency and several excitations assemble
-    the system and preconditioner matrices and set up the linear solver once for all
-    excitations, instead of once per excitation.
 
 #### Bug Fixes
 
