@@ -1883,3 +1883,82 @@ TEST_CASE("WavePortOperator-Failure", "[waveportoperator][Serial][Parallel]")
     CHECK((error > tol) == (idx == unconverged["Index"].get<int>()));
   }
 }
+
+// Wave ports for the modes of one face, each with a solve of its own, have the mode of
+// their rank also above pairs of degenerate modes, of which a Krylov solver finds the
+// second one from roundoff only, and are orthogonal to each other, also when the pair is
+// split a bit. The circular guide has the TE11 pair, TM01 and the TE21 pair.
+TEST_CASE("WavePortOperator modes of degenerate pairs",
+          "[waveportoperator][Serial][Parallel]")
+{
+  const auto split = GENERATE(0.0, 2.0e-6);
+  const auto reduced = GENERATE(false, true);
+  const auto dir = fs::path(PALACE_TEST_DATA_DIR) / "regression" / "input" / "cylinder";
+  auto config = IoData::ParseAndValidate((dir / "driven_wave_tm.json").string().c_str());
+  config["Model"]["Mesh"] = (dir / "mesh" / "cylinder_prism.msh").string();
+  config["Problem"]["Output"] = "";
+  config["Solver"]["Order"] = 2;
+  const double epsilon_r = 2.08;
+  config["Domains"]["Materials"][0]["Permittivity"] = {epsilon_r, epsilon_r * (1.0 + split),
+                                                       epsilon_r};
+
+  // The zeros of J1', J0 and J2', the cutoff wavenumbers times the radius.
+  const std::vector<double> kc_a = {1.841184, 1.841184, 2.404826, 3.054237, 3.054237};
+  const double radius = 2.74e-2;
+  auto &ports = config["Boundaries"]["WavePort"];
+  const json port = ports[0];
+  ports = json::array();
+  for (int mode = 1; mode <= static_cast<int>(kc_a.size()); mode++)
+  {
+    ports.push_back(port);
+    ports.back()["Index"] = ports.back()["Mode"] = mode;
+    ports.back()["Active"] = ports.back()["Excitation"] = (mode == 1);
+  }
+
+  MPI_Comm comm = Mpi::World();
+  IoData iodata(config, /*print=*/false);
+  auto mesh_io = LoadScaleParMesh(iodata, comm);
+  SpaceOperator space_op(iodata, mesh_io);
+  auto &wp_op = space_op.GetWavePortOp();
+  const double a = iodata.units.Nondimensionalize<Units::ValueType::LENGTH>(radius);
+  auto GetOmega = [&](double freq)
+  {
+    return 2.0 * std::numbers::pi *
+           iodata.units.Nondimensionalize<Units::ValueType::FREQUENCY>(freq);
+  };
+  if (reduced)
+  {
+    // The port modes of the online sweep of an adaptive simulation.
+    wp_op.ConfigureReducedModelTraining(5, 1, false);
+    for (double freq = 2.9; freq < 5.0; freq += 0.5)
+    {
+      wp_op.PrepareFrequency(GetOmega(freq));
+    }
+    wp_op.EnableReducedModel(1.0e-4);
+  }
+  for (double freq = 3.0; freq < 5.0; freq += 0.25)
+  {
+    const double omega = GetOmega(freq);
+    for (int mode = 1; mode <= static_cast<int>(kc_a.size()); mode++)
+    {
+      const auto kn = wp_op.GetWavePortKn(mode, omega);
+      CAPTURE(split, reduced, freq, mode, kn);
+      CHECK_THAT(a * std::sqrt(std::abs(epsilon_r * omega * omega - kn * kn)),
+                 WithinRel(kc_a[mode - 1], 1.0e-2));
+
+      // The S-parameters of the field of the mode at all ports.
+      ComplexVector e;
+      space_op.GetWavePortFieldVectorPrimaryEt(mode, omega, e);
+      GridFunction E(space_op.GetNDSpace(), true);
+      E.Real().SetFromTrueDofs(e.Real());
+      E.Imag().SetFromTrueDofs(e.Imag());
+      const double S = std::abs(wp_op.GetPort(mode).GetSParameter(E));
+      for (int other = 1; other < mode; other++)
+      {
+        wp_op.GetWavePortKn(other, omega);
+        CAPTURE(other);
+        CHECK(std::abs(wp_op.GetPort(other).GetSParameter(E)) < 1.0e-2 * S);
+      }
+    }
+  }
+}

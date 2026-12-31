@@ -427,6 +427,14 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
   - Fixed `config["Solver"]["Linear"]["DropSmallEntries"]` on GPUs, where the sparse direct
     solver got a corrupted matrix. With cuDSS, the simulation crashed in the factorization.
     [PR 1333](https://github.com/awslabs/palace/pull/1333).
+  - Fixed the port modes after the first one on cross-sections with degenerate modes, such
+    as the two polarizations of the TE11 mode of a circular guide, for wave ports with
+    `"Mode"` and `BoundaryMode` simulations with `"N"`. The eigenvalue solver could skip the
+    second mode of a pair, and the port then used another mode without a warning. Where it
+    found both, `"Mode": 2` could be the same field as `"Mode": 1`. Solves for more than one
+    mode now search again without the modes already known, which takes more eigenvalue
+    solves, and make degenerate modes orthogonal to each other, also those of several wave
+    ports with the default solver options. `"Mode": 1` does not change. SchemaVer 8-0-1
 
 #### Documentation
 

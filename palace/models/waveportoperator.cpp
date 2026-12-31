@@ -1025,9 +1025,13 @@ WavePortData::WavePortData(const config::WavePortData &data,
   // communicator (all processes), so the config + construction must happen on all
   // processes. The solver_comm (port_comm) restricts solver setup to port processes only.
   {
+    // The default subspace grows with the mode index, but the solver finds the modes of a
+    // wave port one at a time. With the default for a single mode, it finds the same modes
+    // before that of this port as the wave ports for these modes do.
+    const bool default_size = (data.max_size == std::max(2 * mode_idx, mode_idx + 15));
     mode_solver = std::make_unique<ModeEigenSolver>(
         *port_mat_op, &port_normal, *port_surface_terms, *port_nd_fespace, *port_h1_fespace,
-        port_dbc_tdof_list, mode_idx, data.max_size, port_eig_tol,
+        port_dbc_tdof_list, mode_idx, default_size ? 16 : data.max_size, port_eig_tol,
         EigenvalueSolver::WhichType::LARGEST_MAGNITUDE, port_linear, data.eigen_solver,
         data.verbose, port_comm);
   }
@@ -1218,7 +1222,7 @@ void WavePortData::Initialize(double omega)
   {
     BlockTimer bt(Timer::WAVE_PORT_SOLVE);
     const bool has_solver = (port_comm != MPI_COMM_NULL);
-    auto result = mode_solver->Solve(omega, sigma);
+    auto result = mode_solver->Solve(omega, sigma, /*last_mode_only=*/true);
     UpdateFailure();
     if (has_solver)
     {
@@ -1402,13 +1406,13 @@ void WavePortData::ConfigureReducedModelTraining(std::size_t max_samples,
                   (std::numeric_limits<std::size_t>::max() - seed) / num_excitations,
               "Wave-port PROM training snapshot capacity overflow!");
   const std::size_t snapshots = max_samples * num_excitations + seed;
-  MFEM_VERIFY(static_cast<std::size_t>(mode_idx) <=
-                  std::numeric_limits<std::size_t>::max() /
-                      std::max(snapshots, std::size_t{1}),
+  // The other mode of a degenerate pair also trains the basis (ModeEigenSolver::Solve).
+  const std::size_t num_vectors = (mode_idx > 1) ? mode_idx + 1 : 1;
+  MFEM_VERIFY(num_vectors <= std::numeric_limits<std::size_t>::max() /
+                                 std::max(snapshots, std::size_t{1}),
               "Wave-port PROM basis capacity overflow!");
-  const std::size_t capacity = static_cast<std::size_t>(mode_idx) * snapshots;
-  mode_solver->ConfigureReducedModelTraining(
-      std::max(capacity, static_cast<std::size_t>(mode_idx)));
+  mode_solver->ConfigureReducedModelTraining(num_vectors *
+                                             std::max(snapshots, std::size_t{1}));
 }
 
 void WavePortData::EnableReducedModel(double adaptive_tol)

@@ -94,8 +94,10 @@ public:
   // shift sigma stays real (a pure algebraic centering). For real omega (imag = 0) the
   // assembly and solve reduce bit-for-bit to the real-frequency form. Every exact solve
   // starts from the same vector, so its result depends on omega and sigma only, not on the
-  // solves before it.
-  SolveResult Solve(std::complex<double> omega, double sigma);
+  // solves before it. With last_mode_only, the caller uses the last requested mode alone,
+  // so that a combination of it with a degenerate one before it, as from the reduced model,
+  // is not enough.
+  SolveResult Solve(std::complex<double> omega, double sigma, bool last_mode_only = false);
 
   // Collect exact real-frequency eigenvectors for a per-port reduced model. Reduced
   // evaluation remains disabled until EnableReducedModel is called, so adaptive offline
@@ -276,10 +278,30 @@ private:
   // Wave-port-only projection/training state is isolated from the exact eigensolver.
   std::unique_ptr<WavePortReducedModel> reduced_model;
 
-  // Permutation that maps external mode index to eigensolver index, sorted by ascending
-  // |kn - kn_target| (see mode_assembly::TargetDistance). This ensures consistent mode
-  // ordering regardless of eigensolver backend.
-  std::vector<int> mode_perm;
+  // The modes of the last exact solve, by ascending distance |kn - kn_target| (see
+  // mode_assembly::TargetDistance). This ensures consistent mode ordering regardless of
+  // eigensolver backend. Degenerate modes are orthogonal under the unconjugated reaction.
+  struct Mode
+  {
+    std::complex<double> lambda;
+    double distance;
+    ComplexVector x;
+  };
+  std::vector<Mode> modes;
+  bool warned_missing_modes = false;
+
+  // The block B operator of the last exact assembly.
+  const ComplexOperator &GetB() const { return opB_omega ? *opB_omega : *opB; }
+
+  // Solve the assembled eigenvalue problem for the requested modes.
+  void FindModes();
+
+  // Whether the eigenvalues of two modes are equal within the accuracy of the solve.
+  bool IsDegenerate(std::complex<double> l1, std::complex<double> l2) const;
+
+  // The unconjugated reaction of a mode with a vector x, up to a factor of the mode, given
+  // B x.
+  std::complex<double> GetReaction(const Mode &mode, const ComplexVector &Bx) const;
 
   // Evaluate frequency-dependent Att and Ann from shared components, then build block A,
   // and block B when it depends on frequency (MPI collective on the FE-space

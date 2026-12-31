@@ -5,12 +5,12 @@
 #define PALACE_MODELS_WAVE_PORT_REDUCED_MODEL_HPP
 
 #include <complex>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
 #include <Eigen/Dense>
 #include <mfem.hpp>
-#include "linalg/eps.hpp"
 #include "linalg/operator.hpp"
 #include "linalg/vector.hpp"
 #include "models/modeoperatorassembly.hpp"
@@ -58,10 +58,10 @@ public:
     return enabled && affine_model_ready && solver_comm != MPI_COMM_NULL &&
            basis.size() >= static_cast<std::size_t>(num_modes);
   }
-  bool TrySolve(double omega, double sigma);
+  bool TrySolve(double omega, double sigma, bool last_mode_only);
 
-  void ObserveExactEigenvectors(int num_converged, const EigenvalueSolver &eigen,
-                                const std::vector<int> &mode_perm);
+  void ObserveExactEigenvectors(
+      int n, const std::function<void(int, ComplexVector &)> &get_eigenvector);
   void RecordExactSolve() { stats.exact_solves++; }
   void RecordReducedSolve();
   void RecordFallback() { stats.fallbacks++; }
@@ -130,7 +130,8 @@ private:
   EvaluateDirectResidual(const Eigen::VectorXcd &y, std::complex<double> lambda,
                          const std::vector<std::complex<double>> &coefficients,
                          const std::vector<std::complex<double>> &b_coefficients) const;
-  bool SolveFromGram(double sigma, const Eigen::MatrixXcd &Ar, const Eigen::MatrixXcd &Br,
+  bool SolveFromGram(double sigma, bool last_mode_only, const Eigen::MatrixXcd &Ar,
+                     const Eigen::MatrixXcd &Br,
                      const std::vector<std::complex<double>> &coefficients,
                      const std::vector<std::complex<double>> &b_coefficients);
   bool AddBasisVector(const ComplexVector &x);

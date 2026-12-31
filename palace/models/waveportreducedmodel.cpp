@@ -334,21 +334,19 @@ bool WavePortReducedModel::AddBasisVector(const ComplexVector &x)
   return true;
 }
 
-void WavePortReducedModel::ObserveExactEigenvectors(int num_converged,
-                                                    const EigenvalueSolver &eigen,
-                                                    const std::vector<int> &mode_perm)
+void WavePortReducedModel::ObserveExactEigenvectors(
+    int n, const std::function<void(int, ComplexVector &)> &get_eigenvector)
 {
-  if (num_converged <= 0 || basis_cap == 0 || stats.over_basis_limit)
+  if (n <= 0 || basis_cap == 0 || stats.over_basis_limit)
   {
     return;
   }
   const std::size_t old_basis_size = basis.size();
-  const int n = std::min(num_modes, num_converged);
   ComplexVector x(nd_size + h1_size);
   x.UseDevice(true);
   for (int i = 0; i < n; i++)
   {
-    eigen.GetEigenvector(mode_perm[i], x);
+    get_eigenvector(i, x);
     AddBasisVector(x);
   }
   if (!components.empty() && basis.size() > old_basis_size)
@@ -357,7 +355,7 @@ void WavePortReducedModel::ObserveExactEigenvectors(int num_converged,
   }
 }
 
-bool WavePortReducedModel::TrySolve(double omega, double sigma)
+bool WavePortReducedModel::TrySolve(double omega, double sigma, bool last_mode_only)
 {
   const int n = static_cast<int>(basis.size());
   if (!affine_model_ready || n < num_modes || solver_comm == MPI_COMM_NULL)
@@ -383,7 +381,7 @@ bool WavePortReducedModel::TrySolve(double omega, double sigma)
       Br.noalias() += b_coeff * component.projection;
     }
   }
-  return SolveFromGram(sigma, Ar, Br, coefficients, b_coefficients);
+  return SolveFromGram(sigma, last_mode_only, Ar, Br, coefficients, b_coefficients);
 }
 
 std::optional<double> WavePortReducedModel::EvaluateGramResidual(
@@ -477,8 +475,8 @@ double WavePortReducedModel::EvaluateDirectResidual(
 }
 
 bool WavePortReducedModel::SolveFromGram(
-    double sigma, const Eigen::MatrixXcd &Ar, const Eigen::MatrixXcd &Br,
-    const std::vector<std::complex<double>> &coefficients,
+    double sigma, bool last_mode_only, const Eigen::MatrixXcd &Ar,
+    const Eigen::MatrixXcd &Br, const std::vector<std::complex<double>> &coefficients,
     const std::vector<std::complex<double>> &b_coefficients)
 {
   int n = static_cast<int>(basis.size());
@@ -626,6 +624,11 @@ bool WavePortReducedModel::SolveFromGram(
     {
       return false;
     }
+  }
+  if (last_mode_only && num_modes > 1 &&
+      candidates[num_modes - 1].distance - candidates[num_modes - 2].distance <= gap_tol)
+  {
+    return false;
   }
 
   eigenvalues.clear();

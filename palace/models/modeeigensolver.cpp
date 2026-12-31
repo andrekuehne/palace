@@ -7,7 +7,8 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
-#include <numeric>
+#include <ranges>
+#include <Eigen/Dense>
 #include <mfem.hpp>
 #include "fem/bilinearform.hpp"
 #include "fem/coefficient.hpp"
@@ -55,6 +56,78 @@ bool AnyNonEmpty(MPI_Comm comm,
   Mpi::GlobalOr(1, &any, comm);
   return any;
 }
+
+// The operator B (I - Q Qᴴ), with an orthonormal basis Q of the known modes X = Q R of the
+// eigenvalue problem B x = λ A x. They span an invariant subspace of C = A⁻¹B, so the
+// nonzero eigenvalues of C (I - Q Qᴴ) are those of the other modes.
+class DeflatedOperator : public ComplexOperator
+{
+private:
+  const MPI_Comm comm;
+  const ComplexOperator &B;
+  std::vector<ComplexVector> Q;
+  Eigen::MatrixXcd R;
+  std::vector<std::complex<double>> lambda;
+  mutable ComplexVector z;
+
+  // Set x to (I - Q Qᴴ) x, and return Qᴴ x.
+  Eigen::VectorXcd Project(ComplexVector &x) const
+  {
+    Eigen::VectorXcd b(Q.size());
+    for (std::size_t j = 0; j < Q.size(); j++)
+    {
+      b(j) = linalg::Dot(comm, x, Q[j]);
+      x.Add(-b(j), Q[j]);
+    }
+    return b;
+  }
+
+public:
+  DeflatedOperator(MPI_Comm comm, const ComplexOperator &B)
+    : ComplexOperator(B.Height()), comm(comm), B(B), z(B.Height())
+  {
+    z.UseDevice(true);
+  }
+
+  void AddMode(std::complex<double> l, const ComplexVector &x)
+  {
+    const auto n = static_cast<Eigen::Index>(Q.size());
+    ComplexVector q(x);
+    R.conservativeResizeLike(Eigen::MatrixXcd::Zero(n + 1, n + 1));
+    R.col(n).head(n) = Project(q);
+    R(n, n) = linalg::Normalize(comm, q);
+    Q.push_back(std::move(q));
+    lambda.push_back(l);
+  }
+
+  // Set x, an eigenvector of C (I - Q Qᴴ) for the eigenvalue l, to that of C. It is
+  // s w + Q b with a unit vector w orthogonal to Q, so C w = l w + (l/s) Q b, and w + X c
+  // is an eigenvector of C if (l - λⱼ) cⱼ = (l/s) aⱼ, with Q b = X a. For the known modes
+  // which are degenerate with it, aⱼ is zero.
+  template <typename Function>
+  void RecoverMode(std::complex<double> l, Function &&IsDegenerate, ComplexVector &x) const
+  {
+    Eigen::VectorXcd c = R.triangularView<Eigen::Upper>().solve(Project(x));
+    c *= l / linalg::Normalize(comm, x);
+    for (std::size_t j = 0; j < Q.size(); j++)
+    {
+      c(j) = IsDegenerate(lambda[j]) ? 0.0 : c(j) / (l - lambda[j]);
+    }
+    c = R.triangularView<Eigen::Upper>() * c;
+    for (std::size_t j = 0; j < Q.size(); j++)
+    {
+      x.Add(c(j), Q[j]);
+    }
+    linalg::Normalize(comm, x);
+  }
+
+  void Mult(const ComplexVector &x, ComplexVector &y) const override
+  {
+    z = x;
+    Project(z);
+    B.Mult(z, y);
+  }
+};
 
 #if defined(MFEM_USE_MUMPS)
 // Block low-rank compression tolerance of MUMPS: as for the other problem types
@@ -193,7 +266,7 @@ void ModeEigenSolver::AssembleFrequencyDependent(std::complex<double> omega, dou
 }
 
 ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
-                                                    double sigma)
+                                                    double sigma, bool last_mode_only)
 {
   sigma_cached = sigma;
   omega_cached = omega;
@@ -215,7 +288,7 @@ ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
   {
     // The accepted online path evaluates only preprojected exact affine components. It does
     // not assemble the full finite-element operator.
-    local_reduced_accepted = reduced_model->TrySolve(omega.real(), sigma);
+    local_reduced_accepted = reduced_model->TrySolve(omega.real(), sigma, last_mode_only);
   }
   const bool reduced_attempted = reduced_model->IsEnabled() && !reduce_not_ready;
   int reduced_rejected =
@@ -348,9 +421,30 @@ ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
     direct_pc->SetCallerBlockForm(direct_pc_block_form);
     ksp->SetOperators(*opA, *direct_pc_op);
   }
-  eigen->SetOperators(opB_omega ? *opB_omega : *opB, *opA,
-                      EigenvalueSolver::ScaleType::NONE);
+  FindModes();
+  const int num_conv = static_cast<int>(modes.size());
+  if (real_frequency)
+  {
+    reduced_model->RecordExactSolve();
+  }
+  if (real_frequency && num_conv > 0)
+  {
+    // For more than one mode, train the reduced model with those which are degenerate with
+    // the last one too, so that it can tell them apart, as that for the other ones does.
+    int n = std::min(num_modes, num_conv);
+    while (num_modes > 1 && n < num_conv &&
+           IsDegenerate(modes[n].lambda, modes[num_modes - 1].lambda))
+    {
+      n++;
+    }
+    reduced_model->ObserveExactEigenvectors(n, [this](int i, ComplexVector &x)
+                                            { GetEigenvector(i, x); });
+  }
+  return {num_conv, sigma};
+}
 
+void ModeEigenSolver::FindModes()
+{
   // Every exact solve starts from the same vector, so that its result depends on the
   // frequency and the shift only, not on the solves before it. Within a degenerate pair of
   // modes (TE11 of a circular guide), the solver selects the projection of the start onto
@@ -359,43 +453,157 @@ ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
   // frequency, it turns continuously. The mode of the previous frequency is a poor start in
   // a homogeneous guide: it is already a mode at the next frequency, with only roundoff
   // along the other wanted modes, the second vector of its own pair among them, so roundoff
-  // decides which of them converge. From any single start, the second vector of an exactly
-  // degenerate pair still grows from roundoff only, so the index of a mode above such a
-  // pair is not reliable.
-  eigen->SetInitialSpace(v0);
-
-  int num_conv = eigen->Solve();
-  if (real_frequency)
+  // decides which of them converge.
+  //
+  // From any single start, the second vector of a degenerate pair grows from roundoff only,
+  // often too late. For more than one mode, solve again without the modes already known,
+  // from random starts, which are the same in every run with the same number of processes,
+  // until no requested mode is missing. A wave port solves for one mode at a time, so with
+  // the default options, the modes before its own are those of the wave ports for them.
+  auto Order = [this](std::complex<double> l)
   {
-    reduced_model->RecordExactSolve();
+    return (which_eig == EigenvalueSolver::WhichType::LARGEST_REAL) ? l.real()
+                                                                    : std::abs(l);
+  };
+  auto Distance = [this](std::complex<double> l)
+  {
+    // The shift sigma = -kn_target^2, so kn_target = sqrt(-sigma).
+    return mode_assembly::TargetDistance(
+        mode_assembly::PropagationConstant(-sigma_cached - 1.0 / l, omega_cached),
+        std::sqrt(-sigma_cached));
+  };
+  auto NumFoundBefore = [&](std::complex<double> l)
+  {
+    // The number of modes which the solver finds before those with eigenvalue l.
+    return std::ranges::count_if(
+        modes, [&](const Mode &known)
+        { return !IsDegenerate(known.lambda, l) && Order(known.lambda) > Order(l); });
+  };
+  DeflatedOperator deflated_B(solver_comm, GetB());
+  modes.clear();
+  for (int k = 0; k <= num_modes + num_vec; k++)
+  {
+    ComplexVector start(v0);
+    if (k > 0)
+    {
+      linalg::SetRandomReal(solver_comm, start,
+                            Mpi::Rank(solver_comm) + k * Mpi::Size(solver_comm));
+      linalg::SetSubVector(start, nd_size, nd_size + h1_size, 0.0);
+      linalg::SetSubVector(start, dbc_tdof_list, 0.0);
+    }
+    if (bmo && num_modes > 1)
+    {
+      eigen->SetNumModes((k == 0) ? num_modes : 1,
+                         (k == 0) ? num_vec : std::max(16, num_vec - num_modes + 1));
+    }
+    eigen->SetOperators((k > 0) ? deflated_B : GetB(), *opA,
+                        EigenvalueSolver::ScaleType::NONE);
+    eigen->SetInitialSpace(start);
+    const int num_conv = eigen->Solve();
+    if (num_conv < 1)
+    {
+      if (static_cast<int>(modes.size()) >= num_modes && !warned_missing_modes)
+      {
+        warned_missing_modes = true;
+        Mpi::Warning(solver_comm, "The search for degenerate boundary modes did not "
+                                  "converge: one of them may be missing!\n");
+      }
+      break;
+    }
+
+    // The first solve takes the modes nearest to the target first, the later ones those
+    // which the solver finds first. Of modes degenerate with a known one, take the first of
+    // a solve only, as another one can come from roundoff: the next solves find it. With
+    // all modes from the first solve, the later ones only add missing modes.
+    std::vector<Mode> found(num_conv);
+    std::complex<double> first = eigen->GetEigenvalue(0);
+    for (int i = 0; i < num_conv; i++)
+    {
+      auto &[lambda, distance, x] = found[i];
+      lambda = eigen->GetEigenvalue(i);
+      first = (Order(lambda) > Order(first)) ? lambda : first;
+      distance = Distance(lambda);
+      x.SetSize(nd_size + h1_size);
+      x.UseDevice(true);
+      eigen->GetEigenvector(i, x);
+      if (k > 0)
+      {
+        deflated_B.RecoverMode(
+            lambda, [&, l = lambda](auto known) { return IsDegenerate(known, l); }, x);
+      }
+    }
+    std::ranges::stable_sort(found, {}, [&](const Mode &mode)
+                             { return (k == 0) ? mode.distance : -Order(mode.lambda); });
+    for (auto &mode : found)
+    {
+      auto IsPartner = [&](const Mode &known)
+      { return IsDegenerate(known.lambda, mode.lambda); };
+      if ((&mode != &found.front() && std::ranges::any_of(modes, IsPartner)) ||
+          (bmo && k > 0 && NumFoundBefore(mode.lambda) >= num_modes))
+      {
+        continue;
+      }
+      for (const auto &known : modes | std::views::filter(IsPartner))
+      {
+        // Any combination of degenerate modes is a mode. Make the later ones orthogonal to
+        // the earlier ones under the unconjugated reaction, as for the S-parameters, and
+        // rank them after these also if roundoff does not.
+        ComplexVector Bx(nd_size + h1_size);
+        Bx.UseDevice(true);
+        GetB().Mult(mode.x, Bx);
+        const auto r = GetReaction(known, Bx);
+        GetB().Mult(known.x, Bx);
+        mode.x.Add(-r / GetReaction(known, Bx), known.x);
+        linalg::Normalize(solver_comm, mode.x);
+        mode.distance = std::max(mode.distance, known.distance);
+      }
+      if (num_modes > 1)
+      {
+        deflated_B.AddMode(mode.lambda, mode.x);
+      }
+      modes.push_back(std::move(mode));
+    }
+
+    // All modes which the solver finds before the first one of this solve are known. For
+    // more than one mode, this includes those which are degenerate with the last one.
+    if (num_modes == 1 || NumFoundBefore(first) >= num_modes)
+    {
+      break;
+    }
   }
 
-  // Build a permutation sorted by proximity to the shift target so that mode ordering is
-  // consistent across eigensolver backends (ARPACK vs SLEPc sort eigenvalues differently).
-  // The shift sigma = -kn_target^2, so kn_target = sqrt(-sigma). Sorting by ascending
-  // complex distance |kn - kn_target| (mode_assembly::TargetDistance, shared with the
-  // reduced wave-port solve) puts the mode closest to the target first. Ranking on
+  // Rank the modes by proximity to the shift target so that mode ordering is consistent
+  // across eigensolver backends (ARPACK vs SLEPc sort eigenvalues differently). Sorting by
+  // ascending complex distance |kn - kn_target| (mode_assembly::TargetDistance, shared with
+  // the reduced wave-port solve) puts the mode closest to the target first. Ranking on
   // |Re{kn} - kn_target| alone would let a strongly evanescent mode of a lossy
-  // cross-section outrank the propagating mode. The stable sort keeps the backend order for
+  // cross-section outrank the propagating mode. The stable sort keeps the order above for
   // exact ties.
-  const double kn_target = std::sqrt(-sigma);
-  std::vector<double> distance(num_conv);
-  for (int i = 0; i < num_conv; i++)
-  {
-    distance[i] = mode_assembly::TargetDistance(
-        mode_assembly::PropagationConstant(-sigma - 1.0 / eigen->GetEigenvalue(i), omega),
-        kn_target);
-  }
-  mode_perm.resize(num_conv);
-  std::iota(mode_perm.begin(), mode_perm.end(), 0);
-  std::ranges::stable_sort(mode_perm,
-                           [&distance](int a, int b) { return distance[a] < distance[b]; });
+  std::ranges::stable_sort(modes, {}, &Mode::distance);
+}
 
-  if (real_frequency && num_conv > 0)
-  {
-    reduced_model->ObserveExactEigenvectors(num_conv, *eigen, mode_perm);
-  }
-  return {num_conv, sigma};
+bool ModeEigenSolver::IsDegenerate(std::complex<double> l1, std::complex<double> l2) const
+{
+  return std::abs(l1 - l2) <= 10.0 * eig_tol * std::abs(l2);
+}
+
+std::complex<double> ModeEigenSolver::GetReaction(const Mode &mode,
+                                                  const ComplexVector &Bx) const
+{
+  // For the mode [eₜ; ẽₙ], y = [μ eₜ; ẽₙ] is a left eigenvector for the eigenvalue
+  // μ = -kₙ² = σ + 1/λ, as B = [Btt, 0; -Atnᵀ, 0].
+  ComplexVector y(mode.x);
+  y.UseDevice(true);
+  y.Real().ReadWrite();  // Ensure memory is allocated on device before aliasing
+  y.Imag().ReadWrite();
+  Vector yr(y.Real(), 0, nd_size), yi(y.Imag(), 0, nd_size);
+  yr.UseDevice(true);
+  yi.UseDevice(true);
+  ComplexVector::AXPBY(sigma_cached + 1.0 / mode.lambda, yr, yi, 0.0, yr, yi);
+  yr.SyncAliasMemory(y.Real());
+  yi.SyncAliasMemory(y.Imag());
+  y.Conj();
+  return linalg::Dot(solver_comm, Bx, y);
 }
 
 void ModeEigenSolver::SetSynthesisTol(double eig_tol_new, double ksp_tol_new)
@@ -439,8 +647,7 @@ void ModeEigenSolver::EnableReducedModel(double adaptive_tol, double basis_limit
 
 std::complex<double> ModeEigenSolver::GetEigenvalue(int i) const
 {
-  return reduced_model->HasSolution() ? reduced_model->GetEigenvalue(i)
-                                      : eigen->GetEigenvalue(mode_perm[i]);
+  return reduced_model->HasSolution() ? reduced_model->GetEigenvalue(i) : modes[i].lambda;
 }
 
 double ModeEigenSolver::GetError(int i, EigenvalueSolver::ErrorType type) const
@@ -451,7 +658,24 @@ double ModeEigenSolver::GetError(int i, EigenvalueSolver::ErrorType type) const
                 "Reduced mode solutions only provide backward errors!");
     return reduced_model->GetBackwardError(i);
   }
-  return eigen->GetError(mode_perm[i], type);
+  const auto &[lambda, distance, x] = modes[i];
+  ComplexVector r(x.Size());
+  r.UseDevice(true);
+  GetB().Mult(x, r);
+  opA->AddMult(x, r, -lambda);
+  const double res = linalg::Norml2(solver_comm, r) / linalg::Norml2(solver_comm, x);
+  switch (type)
+  {
+    case EigenvalueSolver::ErrorType::ABSOLUTE:
+      return res;
+    case EigenvalueSolver::ErrorType::RELATIVE:
+      return res / std::abs(lambda);
+    case EigenvalueSolver::ErrorType::BACKWARD:
+      return res /
+             (linalg::SpectralNorm(solver_comm, GetB(), GetB().IsReal()) +
+              std::abs(lambda) * linalg::SpectralNorm(solver_comm, *opA, opA->IsReal()));
+  }
+  return 0.0;
 }
 
 void ModeEigenSolver::GetEigenvector(int i, ComplexVector &x) const
@@ -462,7 +686,7 @@ void ModeEigenSolver::GetEigenvector(int i, ComplexVector &x) const
   }
   else
   {
-    eigen->GetEigenvector(mode_perm[i], x);
+    x = modes[i].x;
   }
 }
 
@@ -1272,11 +1496,12 @@ void ModeEigenSolver::SetUpEigenSolver(MPI_Comm comm)
 #endif
   }
 
+  const int num_eig = bmo ? num_modes : 1;  // See FindModes
   if (type == EigenSolverBackend::ARPACK)
   {
 #if defined(PALACE_WITH_ARPACK)
     auto arpack = std::make_unique<arpack::ArpackEPSSolver>(comm, print);
-    arpack->SetNumModes(num_modes, num_vec);
+    arpack->SetNumModes(num_eig, num_vec);
     arpack->SetTol(eig_tol);
     arpack->SetWhichEigenpairs(which_eig);
     arpack->SetLinearSolver(*ksp);
@@ -1289,7 +1514,7 @@ void ModeEigenSolver::SetUpEigenSolver(MPI_Comm comm)
     auto slepc = std::make_unique<slepc::SlepcEPSSolver>(comm, print);
     slepc->SetType(slepc::SlepcEigenvalueSolver::Type::KRYLOVSCHUR);
     slepc->SetProblemType(slepc::SlepcEigenvalueSolver::ProblemType::GEN_NON_HERMITIAN);
-    slepc->SetNumModes(num_modes, num_vec);
+    slepc->SetNumModes(num_eig, num_vec);
     slepc->SetTol(eig_tol);
     slepc->SetWhichEigenpairs(which_eig);
     slepc->SetLinearSolver(*ksp);
