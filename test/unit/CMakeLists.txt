@@ -48,6 +48,7 @@ add_executable(unit-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/test-eigenmodedriver.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-energybalance.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-errorestimator.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/test-floquetphase.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-floquetport.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-frequencydependentpostpro.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-geodata.cpp
@@ -80,6 +81,8 @@ add_executable(unit-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/test-rap.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-romoperator.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-schema.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/test-sensitivity.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/test-shapederivative.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-smoother.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-solver.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-spaceoperator.cpp
@@ -94,6 +97,7 @@ add_executable(unit-tests
   ${CMAKE_CURRENT_SOURCE_DIR}/test-surfaceterms.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-tablecsv.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-timeaverage.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/test-timeoperator.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-vector.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-waveportimpedance.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/test-waveportoperator.cpp

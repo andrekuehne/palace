@@ -62,6 +62,21 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     and an optional `"Permittivity"` of the conductor on finite conductivity boundaries,
     which models superconducting films by their surface impedance. SchemaVer 6-7-0
     [PR 1309](https://github.com/awslabs/palace/pull/1309).
+  - Added shape and material sensitivities. With the `"Sensitivity"` section, *Palace*
+    writes the derivatives of the capacitance and inductance matrices (electrostatic and
+    magnetostatic simulations), and of the frequencies and quality factors of the eigenmodes,
+    with respect to design parameters, the material properties and the lumped port elements
+    to `sensitivity.json`, with no adjoint solve. The design parameters are given by a table
+    of their velocities at the nodes of the input mesh, for example from DeviceLayout.jl,
+    which *Palace* carries through its refinement of the mesh, so that the derivatives are
+    those of simulations on morphed input meshes, at fixed lumped port elements and source
+    currents. With `"Gradient"`, it also writes the gradients of the outputs with respect to
+    the positions of the mesh nodes, for any number of parameters. SchemaVer 7-1-0.
+    [PR 1127](https://github.com/awslabs/palace/pull/1127).
+  - Added `"ConvergenceFailures"` to `palace.json`: the outputs which did not converge, with
+    their errors and tolerances or a reason. It is empty when all outputs converged. See
+    [Convergence failures](https://awslabs.github.io/palace/dev/guide/postprocessing/#Convergence-failures).
+    [PR 1392](https://github.com/awslabs/palace/pull/1392).
   - Added `config["Problem"]["OutputFormats"]["InteriorBoundaries"]`. With `"TwoSided"`, the
     ParaView boundary output writes each side of an interior boundary, such as a metal
     sheet, as its own cell with the fields of that side instead of their average, tagged by
@@ -76,6 +91,10 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     `FloquetPort`, `SurfaceCurrent`, `FluxLoop`, and `Terminal` entries share one pool of
     indices, with the custom keyword `"x-palace-index-pool"`, for tools which write
     configuration files. [PR 1370](https://github.com/awslabs/palace/pull/1370).
+  - Floquet port S-parameters (`port-floquet-S.csv`) for the excitations of a plane wave on
+    a periodic cell, normalized to the incident plane wave: the reflection and transmission
+    coefficients of each diffraction order
+    [PR 1324](https://github.com/awslabs/palace/pull/1324).
 
 #### Interface Changes
 
@@ -123,6 +142,18 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     one entry, so they cannot be empty. A `"VoltagePath"` needs at least two points, and a
     `"CurrentPath"` at least three. SchemaVer 7-0-0
     [PR 1370](https://github.com/awslabs/palace/pull/1370).
+  - A far-field surface (`Boundaries.Postprocessing.FarField`) on a periodic boundary (a
+    donor or receiver attribute of `Boundaries.Periodic`) is now an error: it cuts through
+    the periodic structure, and its integral is not a far field. So is an interior far-field
+    surface with a face on a plane through the center of its bounding box, such as a single
+    plane across a periodic cell: the side its faces are traced from is then undefined.
+    [PR 1295](https://github.com/awslabs/palace/pull/1295).
+  - With a Floquet wave vector, lumped ports which share an excitation index are now driven
+    in phase, unless `"ExcitationPhase"` is set, or they go through the unit cell. Before,
+    they followed the phase of the wave vector. The same holds for surface currents and
+    current dipoles. The voltages in `port-V.csv` are those of the physical field instead of
+    its periodic envelope.
+    [PR 1415](https://github.com/awslabs/palace/pull/1415).
 
 #### Performance Improvements
 
@@ -158,14 +189,45 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
   - Uniform driven frequency sweeps assemble the frequency-independent lumped port and
     surface current excitation once per excitation, on the excited boundary attributes
     only. [PR 1373](https://github.com/awslabs/palace/pull/1373).
+  - For eigenmode problems without frequency-dependent terms, such as wave ports or
+    second-order absorbing boundaries, the linear solver applies the finest level of the
+    multigrid preconditioner as the system operator, instead of the stiffness, damping, and
+    mass operators one after the other.
+    [PR 1398](https://github.com/awslabs/palace/pull/1398).
+  - With `config["Solver"]["Linear"]["ComplexCoarseSolve"]`, and for the PML subdomain
+    solves, cuDSS now factors the complex-valued matrix in complex arithmetic instead of
+    the equivalent real-valued system of twice the size, as SuperLU_DIST, STRUMPACK, and
+    MUMPS do. On one V100, a direct solve with 749k complex unknowns peaks at 15.4 GiB of
+    GPU memory instead of 29.4 GiB. Results change at the level of the linear solver
+    tolerance. SchemaVer 7-1-1
+    [PR 1333](https://github.com/awslabs/palace/pull/1333).
 
 #### Bug Fixes
 
+  - Fixed the stored energies of lumped capacitors and inductors in transient simulations,
+    `E_cap` and `E_ind` in `domain-E.csv`, which were always zero. The inductor energy uses
+    the flux linkage of each inductive lumped port, integrated in time together with the
+    fields. With capacitive lumped ports, the transient interface participation ratios in
+    `surface-Q.csv` now include `E_cap` in their normalization, as in the frequency domain.
+    [PR 1367](https://github.com/awslabs/palace/pull/1367).
+  - Fixed the current of the voltage-current impedance `Z_VI` (and so `L_VI` and `C_VI`) of
+    boundary mode simulations in magnetic materials: the current is now the line integral of
+    the in-plane magnetic field `H_t = μ⁻¹ B_t`, instead of `B_t`, which was only correct
+    for `μ_r = 1`: for a CPW on a substrate with `μ_r = 2`, `Z_VI` was 28% lower than
+    `Z_PV`. `H_t` is projected onto the edge elements with the mean of the values of the
+    elements sharing each edge, so `Z_VI` also changes slightly for `μ_r = 1`.
+    [PR 1374](https://github.com/awslabs/palace/pull/1374).
   - Fixed the exact wave port mode solves in the online sweep of adaptive driven
     simulations with circuit synthesis (`"AdaptiveCircuitSynthesis"`), which used the
     tolerances of the synthesis, 1e-11 for the eigenvalue solve and 1e-12 for its linear
     solves, instead of the configured `"EigenTol"` and `"KSPTol"` of the ports.
     [PR 1384](https://github.com/awslabs/palace/pull/1384).
+  - Fixed the circuit synthesis (`"AdaptiveCircuitSynthesis"`) with wave ports on
+    nonconforming meshes, for example after adaptive mesh refinement. The port modes in the
+    synthesized circuit were wrong, and so were `Y_ref` and `Z_ref` in
+    `rom-port-reference.csv`, and the circuit reduced to its ports did not reproduce the
+    S-parameters of the simulation. `port-S.csv` and `rom-coupled-S.csv` were not affected.
+    [PR 1416](https://github.com/awslabs/palace/pull/1416).
   - Fixed coordinate-path line integrals (wave port `"VoltagePath"`, and the `"VoltagePath"`
     and `"CurrentPath"` of `config["Boundaries"]["Postprocessing"]["Impedance"]` and
     `["Voltage"]`) which aborted with "LineIntegrator failed to locate a quadrature point in
@@ -226,6 +288,10 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     below cutoff, for example in total internal reflection. Such a port only terminates the
     model and needs no incident wave: it reports the orders which carry power, if any.
     [PR 1289](https://github.com/awslabs/palace/pull/1289).
+  - Fixed the evanescent orders of Floquet ports next to a material with gain, for example a
+    `"PoleResidue"` fit which is not exactly passive: they grew away from the port instead of
+    decaying, so that the smallest gain changed the S-parameters.
+    [PR 1424](https://github.com/awslabs/palace/pull/1424).
   - With a Floquet wave vector and `Solver.Linear.PCMatShifted`, the preconditioner matrix
     is now unsymmetric for the sparse direct solvers, which were told that it is symmetric
     positive definite: with MUMPS, the linear solver did not converge and gave wrong
@@ -324,12 +390,22 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     none of their unknowns, which can happen with `"Order": 1`
     ([#1317](https://github.com/awslabs/palace/issues/1317)).
     [PR 1382](https://github.com/awslabs/palace/pull/1382).
-  - Fixed the S-parameters and voltages of wave and lumped ports in uniform driven sweeps
-    with a Floquet wave vector (`"FloquetWaveVector"`). The ports were applied to the
-    solution, which is the periodic part of the field, without the phase of the wave vector,
-    so that power was lost and phases were wrong. Adaptive sweeps, eigenmode simulations,
-    and ports which touch periodic boundaries do not include the phase, nor do wave ports
-    which touch second-order absorbing boundaries.
+  - Fixed wave ports, lumped ports, surface currents, and current dipoles with a Floquet
+    wave vector (`Boundaries.Periodic.FloquetWaveVector`) in driven and eigenmode
+    simulations. They were applied to the periodic envelope of the field without the Floquet
+    phase, so that ports lost power and phases between ports and sources were wrong.
+    [PR 1415](https://github.com/awslabs/palace/pull/1415).
+  - Fixed far-field extraction with a Floquet wave vector
+    (`Boundaries.Periodic.FloquetWaveVector`): the Stratton-Chu integral took the periodic
+    envelopes of the fields, without their Floquet phase.
+    [PR 1295](https://github.com/awslabs/palace/pull/1295).
+  - Fixed the COMSOL mesh reader (`.mphbin`, `.mphtxt`) for files whose counts or indices do
+    not match their data, and for truncated binary files, which could crash *Palace* or give
+    a wrong mesh. They are now rejected with an error.
+    [PR 1409](https://github.com/awslabs/palace/pull/1409).
+  - Fixed `config["Solver"]["Linear"]["DropSmallEntries"]` on GPUs, where the sparse direct
+    solver got a corrupted matrix. With cuDSS, the simulation crashed in the factorization.
+    [PR 1333](https://github.com/awslabs/palace/pull/1333).
 
 #### Documentation
 
@@ -389,6 +465,14 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
     circuit synthesis), and `qpu17_eigenmode`. Their mesh is gzip-compressed, so they are
     skipped when MFEM is built without zlib.
     [PR 1342](https://github.com/awslabs/palace/pull/1342).
+  - The Spack package builds MFEM with exceptions, which the unit tests need, when it
+    builds the tests (`--test root`), without `^mfem+exceptions`.
+    [PR 1383](https://github.com/awslabs/palace/pull/1383).
+  - The Spack package does not build the unit tests with Catch2 3.16.1 and later, which pass
+    the extra arguments of `catch_discover_tests` to the test as one
+    ([catchorg/Catch2#3239](https://github.com/catchorg/Catch2/issues/3239)), so that the
+    unit tests on MFEM's debug device and on GPUs failed.
+    [PR 1383](https://github.com/awslabs/palace/pull/1383).
 
 ## [0.20.0] - 2026-11-23
 
