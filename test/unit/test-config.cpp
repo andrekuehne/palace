@@ -1017,8 +1017,10 @@ TEST_CASE("Config Index pools of the schema", "[config][Serial]")
 TEST_CASE("Config port excitations with plane waves", "[config][Serial]")
 {
   // A single port with "Excitation" 1 is upgraded to its "Index" for the S-parameters, and
-  // otherwise single ports must give their "Index" as "Excitation". There are none with
-  // plane waves, which share the excitation indices of the ports: these are kept as given.
+  // otherwise single ports must give their "Index" as "Excitation". Plane waves share the
+  // excitation indices of the ports, which are then kept as given: without Floquet ports,
+  // there are no S-parameters with plane waves, and with them, single ports must give their
+  // "Index" for the Floquet port S-parameters.
   json config = {
       {"Problem", {{"Type", "Driven"}, {"Output", "test_output"}}},
       {"Model", {{"Mesh", "test.msh"}}},
@@ -1055,6 +1057,19 @@ TEST_CASE("Config port excitations with plane waves", "[config][Serial]")
   config["Boundaries"]["LumpedPort"][0]["Excitation"] = 2;
   CHECK(PortExcitation() == std::pair(2, false));  // Alone in its excitation
 
+  // With a Floquet port, the plane wave has Floquet port S-parameters, and the single ports
+  // must then give their "Index", unless one shares the excitation of the plane wave.
+  config["Boundaries"]["FloquetPort"] = {
+      {{"Index", 4}, {"Attributes", {4}}, {"Excitation", 4}}};
+  CHECK_THROWS_WITH(PortExcitation(), Catch::Matchers::ContainsSubstring(
+                                          "for single ports next to plane waves"));
+  config["Boundaries"]["LumpedPort"][0]["Excitation"] = 3;
+  CHECK(PortExcitation() == std::pair(3, false));
+  config["Boundaries"]["LumpedPort"][0]["Excitation"] = true;
+  CHECK(PortExcitation() == std::pair(1, true));  // Excited with the plane wave
+  config["Boundaries"].erase("FloquetPort");
+
+  config["Boundaries"]["LumpedPort"][0]["Excitation"] = 2;
   config["Domains"].erase("PlaneWave");
   CHECK_THROWS_WITH(PortExcitation(), Catch::Matchers::ContainsSubstring(
                                           "\"Excitation\" must match \"Index\""));
@@ -1811,6 +1826,110 @@ TEST_CASE("Config Eigenmode iteration limits", "[config][Serial]")
   const config::EigenSolverData nonlinear(json{{"Target", 1.0}, {"NonlinearMaxIts", 500}});
   CHECK(nonlinear.max_it == 1'000'000);
   CHECK(nonlinear.nonlinear_max_it == 500);
+}
+
+TEST_CASE("Config Sensitivity", "[config][Serial]")
+{
+  auto Config = [](const json &sensitivity)
+  {
+    return json{
+        {"Problem", {{"Type", "Electrostatic"}, {"Output", "test_output"}}},
+        {"Model", {{"Mesh", "test.msh"}}},
+        {"Domains", {{"Materials", {{{"Attributes", {1}}}}}}},
+        {"Boundaries",
+         {{"Ground", {{"Attributes", {1}}}},
+          {"Terminal",
+           {{{"Index", 1}, {"Attributes", {2}}}, {{"Index", 2}, {"Attributes", {3}}}}}}},
+        {"Solver", json::object()},
+        {"Sensitivity", sensitivity}};
+  };
+  using Catch::Matchers::ContainsSubstring;
+
+  SECTION("Velocities and defaults")
+  {
+    const auto config = Config({{"Velocities", "velocities.csv"}});
+    IoData iodata(config, false);
+    const auto &sensitivity = iodata.sensitivity;
+    CHECK(sensitivity.velocities == "velocities.csv");
+    CHECK(!sensitivity.empty());
+    const IoData material_only(Config(json::object()), false);
+    CHECK(!material_only.sensitivity.empty());
+    CHECK(material_only.sensitivity.velocities.empty());
+    auto none = Config(json::object());
+    none.erase("Sensitivity");
+    CHECK(IoData(none, false).sensitivity.empty());
+
+    const auto resolved = IoData::ConcretizeDefaults(iodata, config);
+    CHECK(resolved["Sensitivity"] == json{{"Velocities", "velocities.csv"}});
+  }
+
+  SECTION("Eigenmode problems")
+  {
+    auto config = Config(json::object());
+    config["Problem"]["Type"] = "Eigenmode";
+    config["Boundaries"] = {{"PEC", {{"Attributes", {1}}}}};
+    config["Solver"] = {{"Eigenmode", {{"N", 2}, {"Target", 1.0}}}};
+    CHECK(!IoData(config, false).sensitivity.empty());
+
+    // With a domain conductivity, the eigenvalue solve does without the divergence-free
+    // projection.
+    auto conductor = config;
+    conductor["Domains"]["Materials"][0]["Conductivity"] = 1.0;
+    CHECK_NOTHROW(IoData(conductor, false));
+
+    auto pml = config;
+    pml["Domains"]["Materials"][0]["Attributes"] = {1, 2};
+    pml["Domains"]["PML"] = json::array({json{{"Attributes", {2}}}});
+    CHECK_THROWS_WITH(IoData(pml, false), ContainsSubstring("PML regions"));
+
+    auto dispersive = config;
+    dispersive["Domains"]["Materials"][0]["Permittivity"] = {
+        {"HighFrequencyLimit", 2.0},
+        {"Terms",
+         {{{"Type", "Debye"}, {"DeltaPermittivity", 1.5}, {"RelaxationTime", 0.02}}}}};
+    CHECK_THROWS_WITH(IoData(dispersive, false),
+                      ContainsSubstring("frequency-dependent permittivities"));
+  }
+
+  SECTION("Magnetostatic problems")
+  {
+    auto config = Config({{"Velocities", "velocities.csv"}});
+    config["Problem"]["Type"] = "Magnetostatic";
+    config["Boundaries"] = {{"PEC", {{"Attributes", {1}}}},
+                            {"SurfaceCurrent",
+                             {{{"Index", 1}, {"Attributes", {2}}, {"Direction", "+X"}},
+                              {{"Index", 2}, {"Attributes", {3}}, {"Direction", "+X"}}}}};
+    IoData iodata(config, false);
+    CHECK(iodata.sensitivity.velocities == "velocities.csv");
+
+    auto shorted = config;
+    shorted["Solver"] = {{"Magnetostatic", {{"InactivePorts", "Short"}}}};
+    CHECK_THROWS_WITH(IoData(shorted, false), ContainsSubstring("shorted inactive ports"));
+    auto coaxial = config;
+    coaxial["Boundaries"]["SurfaceCurrent"][1]["Direction"] = "+R";
+    CHECK_THROWS_WITH(IoData(coaxial, false),
+                      ContainsSubstring("coaxial surface current sources"));
+    // The gradient too, while the material derivatives alone are available.
+    coaxial["Sensitivity"] = {{"Gradient", true}};
+    CHECK_THROWS_WITH(IoData(coaxial, false),
+                      ContainsSubstring("coaxial surface current sources"));
+    coaxial["Sensitivity"] = json::object();
+    CHECK_NOTHROW(IoData(coaxial, false));
+  }
+
+  SECTION("Periodic boundaries")
+  {
+    auto config = Config({{"Gradient", true}});
+    config["Boundaries"]["Periodic"] = {{"BoundaryPairs",
+                                         {{{"DonorAttributes", {4}},
+                                           {"ReceiverAttributes", {5}},
+                                           {"Translation", {1.0, 0.0, 0.0}}}}}};
+    CHECK_THROWS_WITH(IoData(config, false), ContainsSubstring("periodic boundaries"));
+    config["Sensitivity"] = {{"Velocities", "velocities.csv"}};
+    CHECK_THROWS_WITH(IoData(config, false), ContainsSubstring("periodic boundaries"));
+    config["Sensitivity"] = json::object();
+    CHECK_NOTHROW(IoData(config, false));
+  }
 }
 
 TEST_CASE("Config output formats", "[config][Serial]")

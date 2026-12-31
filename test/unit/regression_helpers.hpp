@@ -14,6 +14,7 @@
 
 namespace palace
 {
+class IoData;
 class Table;
 }  // namespace palace
 
@@ -78,6 +79,11 @@ struct RegressionOptions
   // Expected volumetric-output directories.
   bool paraview_fields = true;
   bool gridfunction_fields = false;
+  // Expect sensitivity.json, which custom checks can read next to the output CSVs.
+  bool sensitivity = false;
+  // Called on every process in the staged input folder before the solve, for example to
+  // write the design velocities of a sensitivity case.
+  std::function<void(const IoData &)> prepare;
   // Run the case with "Estimator": false, in a stage of its own. The error estimator must
   // then not be constructed, and error-indicators.csv must not be written.
   bool skip_estimator = false;

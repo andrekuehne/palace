@@ -169,6 +169,12 @@ PlaneWaveOperator::GetTotalFieldMarker(int idx, const FiniteElementSpace &nd_fes
   return tmark;
 }
 
+std::array<double, 3> PlaneWaveOperator::GetFloquetWaveVector(double omega) const
+{
+  return mat_op ? mat_op->GetFloquetWaveVector(omega)
+                : std::array<double, 3>{0.0, 0.0, 0.0};
+}
+
 bool PlaneWaveOperator::GetIncidentField(int idx, double omega,
                                          const FiniteElementSpace &nd_fespace,
                                          ComplexVector &g) const
@@ -185,16 +191,7 @@ bool PlaneWaveOperator::GetIncidentField(int idx, double omega,
   // which is the unknown with a Floquet wave vector k_F.
   auto &fes = const_cast<mfem::ParFiniteElementSpace &>(nd_fespace.Get());
   auto &mesh = *fes.GetParMesh();
-  mfem::Vector kf(3);
-  kf = 0.0;
-  if (src.kf.Size() == 3)
-  {
-    kf = src.kf;
-    if (src.kf_scaled)
-    {
-      kf *= omega;
-    }
-  }
+  const auto kf = GetFloquetWaveVector(omega);
   const int n = fes.GetTrueVSize();
   g.SetSize(n);
   g.UseDevice(true);
@@ -212,7 +209,7 @@ bool PlaneWaveOperator::GetIncidentField(int idx, double omega,
           for (int d = 0; d < 3; d++)
           {
             phase += src.direction(d) * (x(d) - src.origin(d));
-            phase_f += kf(d) * x(d);
+            phase_f += kf[d] * x(d);
           }
           phase = phase * omega / src.c - phase_f;
           const double f =
@@ -274,14 +271,14 @@ bool PlaneWaveOperator::GetIncidentField(int idx, double omega,
     // configuration file.
     mfem::Vector k(src.direction);
     k *= omega / src.c / mesh_scale;
-    kf *= 1.0 / mesh_scale;
     const auto msg = fmt::format(
         "Plane wave {:d}: the incident field is not quasi-periodic with the Floquet wave "
         "vector of the periodic boundaries (relative jump {:.2e} across them). The "
         "Floquet wave vector [{:.6e}, {:.6e}, {:.6e}] must be the part of the wave vector "
         "of the plane wave [{:.6e}, {:.6e}, {:.6e}] along the periodic directions, up to a "
         "reciprocal lattice vector",
-        idx, rel, kf(0), kf(1), kf(2), k(0), k(1), k(2));
+        idx, rel, kf[0] / mesh_scale, kf[1] / mesh_scale, kf[2] / mesh_scale, k(0), k(1),
+        k(2));
     MFEM_VERIFY(rel <= 1.0e-2, msg << "!");
     if (warned_interpolated.insert(idx).second)
     {
@@ -301,16 +298,7 @@ void PlaneWaveOperator::GetIncidentField(int idx, double omega,
 {
   const auto &src = sources.at(idx);
   auto &fes = const_cast<mfem::ParFiniteElementSpace &>(nd_fespace.Get());
-  mfem::Vector kf(3);
-  kf = 0.0;
-  if (src.kf.Size() == 3)
-  {
-    kf = src.kf;
-    if (src.kf_scaled)
-    {
-      kf *= omega;
-    }
-  }
+  const auto kf = GetFloquetWaveVector(omega);
   g.SetSize(fes.GetTrueVSize());
   g.UseDevice(true);
   mfem::Array<int> vdofs;
@@ -328,7 +316,7 @@ void PlaneWaveOperator::GetIncidentField(int idx, double omega,
           for (int d = 0; d < 3; d++)
           {
             phase += src.direction(d) * (x(d) - src.origin(d));
-            phase_f += kf(d) * x(d);
+            phase_f += kf[d] * x(d);
           }
           phase = phase * omega / src.c - phase_f;
           const double f =
@@ -870,11 +858,17 @@ bool PlaneWaveOperator::AddExcitationVector(int excitation_idx, double omega,
 void PlaneWaveOperator::SetUpBackground(const MaterialOperator &mat_op,
                                         const FiniteElementSpace &nd_fespace)
 {
+  this->mat_op = &mat_op;
   // The incident field only enters the right-hand side through the elements outside of the
   // total-field region which are coupled to it, and it is the plane wave of a homogeneous
-  // medium: these elements must have one isotropic, lossless, non-dispersive material. Each
-  // process checks the attributes of its own elements, since the material operator only
-  // knows the local attributes, and the results are reduced before any process aborts.
+  // medium: these elements must have one isotropic, lossless, non-dispersive material, the
+  // background. Outside of the region, the solution is the scattered field, and the total
+  // field is the scattered field plus the incident field of the background: an element of
+  // another material would only scatter the scattered field, as if the incident wave passed
+  // through it unchanged, so all the elements outside of the region, except those of PML
+  // regions, must have the background material. Each process checks the attributes of its
+  // own elements, since the material operator only knows the local attributes, and the
+  // results are reduced before any process aborts.
   constexpr double tol = 1.0e-12;
   auto IsScalar = [](const mfem::DenseMatrix &M, double diag)
   {
@@ -890,6 +884,19 @@ void PlaneWaveOperator::SetUpBackground(const MaterialOperator &mat_op,
     }
     return true;
   };
+  auto IsIsotropicLossless = [&mat_op, &IsScalar](int attr)
+  {
+    return IsScalar(mat_op.GetPermittivityReal(attr),
+                    mat_op.GetPermittivityReal(attr)(0, 0)) &&
+           IsScalar(mat_op.GetInvPermeability(attr),
+                    mat_op.GetInvPermeability(attr)(0, 0)) &&
+           IsScalar(mat_op.GetPermittivityImag(attr), 0.0) &&
+           IsScalar(mat_op.GetConductivity(attr), 0.0) &&
+           IsScalar(mat_op.GetInvLondonDepth(attr), 0.0) &&
+           mat_op.GetFrequencyDependentPermittivityModelMaterial(attr) < 0;
+  };
+  const auto pml_attr = mat_op.HasPML() ? mat_op.GetPMLAttributes() : std::vector<int>{};
+  auto IsPML = [&pml_attr](int attr) { return std::ranges::binary_search(pml_attr, attr); };
   const mfem::ParFiniteElementSpace &fes = nd_fespace.Get();
   const mfem::ParMesh &mesh = *fes.GetParMesh();
   mfem::Array<int> l_c, layer;
@@ -909,12 +916,7 @@ void PlaneWaveOperator::SetUpBackground(const MaterialOperator &mat_op,
       n_layer++;
       const double eps = mat_op.GetPermittivityReal(attr)(0, 0),
                    muinv = mat_op.GetInvPermeability(attr)(0, 0);
-      if (!IsScalar(mat_op.GetPermittivityReal(attr), eps) ||
-          !IsScalar(mat_op.GetInvPermeability(attr), muinv) ||
-          !IsScalar(mat_op.GetPermittivityImag(attr), 0.0) ||
-          !IsScalar(mat_op.GetConductivity(attr), 0.0) ||
-          !IsScalar(mat_op.GetInvLondonDepth(attr), 0.0) ||
-          mat_op.GetFrequencyDependentPermittivityModelMaterial(attr) >= 0)
+      if (!IsIsotropicLossless(attr))
       {
         bad_attr = std::max(bad_attr, attr);
       }
@@ -946,14 +948,39 @@ void PlaneWaveOperator::SetUpBackground(const MaterialOperator &mat_op,
                                  "surrounded by a single homogeneous material, but the "
                                  "elements outside of the region which touch it have "
                                  "different permittivities or permeabilities!");
+    // The rest of the domain outside of the region, except the PML regions, has the
+    // material of the layer: what the incident wave illuminates must be inside the region.
+    int other_attr = 0;
+    for (int e = 0; e < mesh.GetNE(); e++)
+    {
+      const int attr = mesh.GetAttribute(e);
+      if (src.attr_marker[attr - 1] || IsPML(attr))
+      {
+        continue;
+      }
+      if (!IsIsotropicLossless(attr) ||
+          std::abs(mat_op.GetPermittivityReal(attr)(0, 0) - eps_max) > tol * eps_max ||
+          std::abs(mat_op.GetInvPermeability(attr)(0, 0) - muinv_max) > tol * muinv_max)
+      {
+        other_attr = std::max(other_attr, attr);
+      }
+    }
+    Mpi::GlobalMax(1, &other_attr, fes.GetComm());
+    MFEM_VERIFY(
+        other_attr == 0,
+        "Plane wave " << idx << ": domain attribute " << other_attr
+                      << " outside of the total-field region does not have the background "
+                         "material (relative permittivity "
+                      << fmt::format("{:.3e}", eps_max) << ", relative permeability "
+                      << fmt::format("{:.3e}", 1.0 / muinv_max)
+                      << "), which the incident wave would pass through unchanged: the "
+                         "total-field region must contain all the materials of the domain "
+                         "other than the background, except PML regions!");
     // PML regions truncate the scattered field, as absorbing boundaries do, and their
     // attributes have the material of the background, so they would pass the check above:
     // they must not overlap the total-field region nor touch its closure, even at a vertex.
     if (mat_op.HasPML())
     {
-      const auto pml_attr = mat_op.GetPMLAttributes();
-      auto IsPML = [&pml_attr](int attr)
-      { return std::ranges::binary_search(pml_attr, attr); };
       mfem::Array<int> neighbors, bdr_neighbors;
       GetVertexNeighbors(idx, const_cast<mfem::ParMesh &>(mesh), neighbors, bdr_neighbors);
       int touching = 0;
@@ -980,11 +1007,7 @@ void PlaneWaveOperator::SetUpBackground(const MaterialOperator &mat_op,
     }
 
     src.c = std::sqrt(muinv_max / eps_max);
-    if (mat_op.HasWaveVector())
-    {
-      src.kf = mat_op.GetWaveVector();
-      src.kf_scaled = mat_op.HasFloquetFrequencyScaling();
-    }
+    src.mu_r = 1.0 / muinv_max;
     Mpi::Print(" Plane wave {:d}: background relative permittivity = {:.3e}, relative "
                "permeability = {:.3e}\n",
                idx, eps_max, 1.0 / muinv_max);
@@ -1087,6 +1110,8 @@ void PlaneWaveOperator::CheckPeriodicity(const config::PeriodicBoundaryData &per
     a.push_back(std::move(t));
   }
 
+  const bool scaled =
+      mat_op && mat_op->HasWaveVector() && mat_op->HasFloquetFrequencyScaling();
   for (const auto &[idx, src] : sources)
   {
     // The largest mismatch over the frequencies of the sweep, and its message.
@@ -1094,35 +1119,27 @@ void PlaneWaveOperator::CheckPeriodicity(const config::PeriodicBoundaryData &per
     std::string worst_msg;
     for (const double w : omega)
     {
-      mfem::Vector kf(3);
-      kf = 0.0;
-      if (src.kf.Size() == 3)
-      {
-        kf = src.kf;
-        if (src.kf_scaled)
-        {
-          kf *= w;
-        }
-      }
+      const auto kf = GetFloquetWaveVector(w);
       mfem::Vector dk(src.direction);
       dk *= w / src.c;
-      dk -= kf;
+      for (int d = 0; d < 3; d++)
+      {
+        dk(d) -= kf[d];
+      }
       double mismatch = 0.0;
       for (const auto &t : a)
       {
         // A fixed k_F may differ from the tangential wave vector by a reciprocal lattice
         // vector, while a k_F which scales with the frequency must match it.
         const double phase = dk * t;
-        mismatch = std::max(mismatch,
-                            std::abs(src.kf_scaled
-                                         ? phase
-                                         : std::remainder(phase, 2.0 * std::numbers::pi)));
+        mismatch = std::max(
+            mismatch,
+            std::abs(scaled ? phase : std::remainder(phase, 2.0 * std::numbers::pi)));
       }
       if (mismatch > 1.0e-6)
       {
         mfem::Vector k(src.direction);
         k *= w / src.c / mesh_scale;
-        kf *= 1.0 / mesh_scale;
         const auto msg = fmt::format(
             "Plane wave {:d}: the incident field is not quasi-periodic with the Floquet "
             "wave vector across the periodic boundaries at {:.6e} GHz (phase mismatch "
@@ -1130,9 +1147,10 @@ void PlaneWaveOperator::CheckPeriodicity(const config::PeriodicBoundaryData &per
             "Floquet wave vector [{:.6e}, {:.6e}, {:.6e}] (zero if not given) must be the "
             "part of the wave vector of the plane wave [{:.6e}, {:.6e}, {:.6e}] along the "
             "periodic directions{}",
-            idx, w * unit_GHz, mismatch, kf(0), kf(1), kf(2), k(0), k(1), k(2),
-            src.kf_scaled ? ", with \"FloquetReferenceFrequency\""
-                          : ", up to a reciprocal lattice vector");
+            idx, w * unit_GHz, mismatch, kf[0] / mesh_scale, kf[1] / mesh_scale,
+            kf[2] / mesh_scale, k(0), k(1), k(2),
+            scaled ? ", with \"FloquetReferenceFrequency\""
+                   : ", up to a reciprocal lattice vector");
         MFEM_VERIFY(mismatch <= 1.0e-2, msg << "!");
         if (mismatch > worst)
         {

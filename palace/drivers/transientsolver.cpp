@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <mfem.hpp>
+#include <nlohmann/json.hpp>
 #include "drivers/fluxerrorestimator.hpp"
 #include "fem/errorindicator.hpp"
 #include "fem/mesh.hpp"
@@ -84,7 +85,8 @@ TransientSolver::Solve(const std::vector<std::unique_ptr<Mesh>> &mesh) const
                linalg::Norml2(space_op.GetComm(), E),
                linalg::Norml2(space_op.GetComm(), B));
 
-    auto total_domain_energy = post_op.MeasureAndPrintAll(step, E, B, t, J_coef(t));
+    auto total_domain_energy =
+        post_op.MeasureAndPrintAll(step, E, B, t, J_coef(t), time_op.GetFluxLinkage());
 
     // Calculate and record the error indicators.
     if (estimator)
@@ -97,6 +99,8 @@ TransientSolver::Solve(const std::vector<std::unique_ptr<Mesh>> &mesh) const
   BlockTimer bt1(Timer::POSTPRO);
   time_op.PrintStats();
   SaveMetadata(time_op.GetLinearSolver());
+  AddFailure("TransientLinearSolve", nlohmann::json::object(),
+             time_op.GetLinearSolver().TakeFailure());
   post_op.MeasureFinalize(indicator);
   return {indicator, space_op.GlobalTrueVSize()};
 }

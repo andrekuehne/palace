@@ -14,6 +14,7 @@
 #include <complex>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -23,10 +24,12 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
 #include <Eigen/Dense>
+#include <mfem.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -39,6 +42,7 @@
 #include "utils/communication.hpp"
 #include "utils/constants.hpp"
 #include "utils/iodata.hpp"
+#include "utils/nodalfields.hpp"
 #include "utils/omp.hpp"
 #include "utils/outputdir.hpp"
 #include "utils/tablecsv.hpp"
@@ -869,6 +873,64 @@ palace::test::CustomCheck TestFloquetSParams(double rtol, double atol, bool line
   };
 }
 
+// The Floquet port S-parameters of a plane wave against those of the Floquet port
+// excitation with the same incident wave, as complex values in the same run: the column
+// S[..][pw_ex] against S[..][port_ex], for the orders which carry power (not NaN) and are
+// not negligible (above -200 dB in either).
+palace::test::CustomCheck TestFloquetPlaneWave(int port_ex, int pw_ex, double atol)
+{
+  return [port_ex, pw_ex, atol](palace::Table &actual, palace::Table &,
+                                const std::filesystem::path &)
+  {
+    auto Find = [&actual](const std::string &header) -> const palace::Column *
+    {
+      for (const auto &column : actual)
+      {
+        if (column.header_text == header)
+        {
+          return &column;
+        }
+      }
+      return nullptr;
+    };
+    const std::string port_tag = "][" + std::to_string(port_ex) + "]";
+    const std::string pw_tag = "][" + std::to_string(pw_ex) + "]";
+    std::size_t n_compared = 0;
+    for (const auto &column : actual)
+    {
+      const auto &header = column.header_text;
+      const auto pos = header.find(port_tag + "| (dB)");
+      if (header.rfind("|S[", 0) != 0 || pos == std::string::npos)
+      {
+        continue;
+      }
+      const std::string mode = header.substr(3, pos - 3);
+      const auto *abs_pw = Find("|S[" + mode + pw_tag + "| (dB)");
+      const auto *arg_port = Find("arg(S[" + mode + port_tag + ") (deg.)");
+      const auto *arg_pw = Find("arg(S[" + mode + pw_tag + ") (deg.)");
+      REQUIRE(abs_pw);
+      REQUIRE(arg_port);
+      REQUIRE(arg_pw);
+      for (std::size_t row = 0; row < actual.n_rows(); row++)
+      {
+        const double db_port = column.data[row], db_pw = abs_pw->data[row];
+        INFO("row " << row + 1 << ", mode " << mode);
+        CHECK(std::isnan(db_port) == std::isnan(db_pw));
+        if (std::isnan(db_port) || std::isnan(db_pw) || db_port < -200.0 || db_pw < -200.0)
+        {
+          continue;
+        }
+        auto S = [](double db, double deg)
+        { return std::polar(std::pow(10.0, db / 20.0), deg * std::numbers::pi / 180.0); };
+        CHECK(std::abs(S(db_port, arg_port->data[row]) - S(db_pw, arg_pw->data[row])) <=
+              atol);
+        n_compared++;
+      }
+    }
+    CHECK(n_compared > 0);
+  };
+}
+
 // Reciprocity of the coupling between a wave port and the specular order of a Floquet port,
 // compared as complex values: S[w][f] of port-S.csv, with the Floquet port excited, and
 // S[Pf(0;0)..][w] of port-floquet-S.csv, with the wave port excited, are equal for a
@@ -979,6 +1041,319 @@ palace::test::CustomCheck TestErrorIndicatorBounds(double upper, bool nonzero)
 //       reactance/impedance): a wrong-phase result that still conserves power is caught
 //       here. The magnitude column is skipped — |S|=1 is ~0 dB, where a relative diff is
 //       meaningless.
+// Maxwell capacitance matrix entries (aa, ab, bb) of two spheres of radii a and b with
+// centers a distance c apart, from the series of the spheres example documentation.
+std::array<double, 3> SpheresCapacitance(double a, double b, double c)
+{
+  const double u = std::acosh((c * c - a * a - b * b) / (2.0 * a * b));
+  double s_aa = 0.0, s_bb = 0.0, s_ab = 0.0;
+  for (int n = 0; n < 60; n++)
+  {
+    s_aa += 1.0 / (a * std::sinh(n * u) + b * std::sinh((n + 1) * u));
+    s_bb += 1.0 / (b * std::sinh(n * u) + a * std::sinh((n + 1) * u));
+    s_ab += (n > 0) ? 1.0 / std::sinh(n * u) : 0.0;
+  }
+  const double k =
+      4.0 * std::numbers::pi * palace::electromagnetics::epsilon0_ * a * b * std::sinh(u);
+  return {k * s_aa, -k / c * s_ab, k * s_bb};
+}
+
+// A velocity field, at a point in mesh length units.
+using VelocityField = std::function<std::array<double, 3>(const std::array<double, 3> &)>;
+
+// Write the table of the design velocities of a sensitivity case, at the nodes of its
+// input mesh.
+std::function<void(const palace::IoData &)>
+WriteVelocities(std::vector<std::pair<std::string, VelocityField>> fields)
+{
+  return [fields](const palace::IoData &iodata)
+  {
+    MPI_Comm comm = palace::Mpi::World();
+    if (palace::Mpi::Root(comm))
+    {
+      mfem::Mesh mesh(iodata.model.mesh);
+      mesh.EnsureNodes();
+      const auto file_nodes = palace::mesh::FileNodes(mesh, iodata.model.mesh);
+      const auto &fespace = *file_nodes->FESpace();
+      const auto *nodes = file_nodes->HostRead();
+      std::ofstream fo(iodata.sensitivity.velocities);
+      REQUIRE(fo.is_open());
+      fo.precision(17);
+      fo << "x, y, z";
+      for (const auto &[name, V] : fields)
+      {
+        fo << ", " << name << ".x, " << name << ".y, " << name << ".z";
+      }
+      fo << '\n';
+      for (int i = 0; i < fespace.GetNDofs(); i++)
+      {
+        std::array<double, 3> x = {0.0, 0.0, 0.0};
+        for (int c = 0; c < mesh.SpaceDimension(); c++)
+        {
+          x[c] = nodes[fespace.DofToVDof(i, c)];
+        }
+        fo << x[0] << ", " << x[1] << ", " << x[2];
+        for (const auto &[name, V] : fields)
+        {
+          const auto v = V(x);
+          fo << ", " << v[0] << ", " << v[1] << ", " << v[2];
+        }
+        fo << '\n';
+      }
+    }
+    palace::Mpi::Barrier(comm);
+  };
+}
+
+// Affine velocity fields.
+std::array<double, 3> Dilation(const std::array<double, 3> &x)
+{
+  return x;
+}
+
+std::array<double, 3> TranslationX(const std::array<double, 3> &)
+{
+  return {1.0, 0.0, 0.0};
+}
+
+std::array<double, 3> TranslationY(const std::array<double, 3> &)
+{
+  return {0.0, 1.0, 0.0};
+}
+
+std::array<double, 3> TranslationZ(const std::array<double, 3> &)
+{
+  return {0.0, 0.0, 1.0};
+}
+
+// The sensitivities written next to an output CSV file.
+nlohmann::json ReadSensitivities(const std::filesystem::path &path)
+{
+  std::ifstream fj(path.parent_path() / "sensitivity.json");
+  REQUIRE(fj.is_open());
+  return nlohmann::json::parse(fj);
+}
+
+// The design velocities of the spheres case, in cm: a dilation, a translation, and the
+// radius of sphere A, of radius 1 cm and center (-2.5, 0, 0) cm, whose radial velocity is
+// 1 on it and 0 beyond 1 cm from it.
+std::function<void(const palace::IoData &)> SpheresVelocities()
+{
+  return WriteVelocities(
+      {{"dilation", Dilation},
+       {"tx", TranslationX},
+       {"radius_a", [](const std::array<double, 3> &x)
+        {
+          const std::array<double, 3> d = {x[0] + 2.5, x[1], x[2]};
+          const double r = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]),
+                       psi = std::clamp(2.0 - r, 0.0, 1.0);
+          return (r > 0.0) ? std::array{psi * d[0] / r, psi * d[1] / r, psi * d[2] / r}
+                           : std::array{0.0, 0.0, 0.0};
+        }}});
+}
+
+// Check the sensitivities of the spheres case, next to terminal-C.csv: the exact discrete
+// identities of the capacitances (C for a dilation and for a relative change of the
+// permittivity, and 0 for a translation), and their derivatives with respect to the radius
+// of sphere A against the analytic series, to the discretization error.
+palace::test::CustomCheck
+TestSpheresSensitivity(const palace::test::RegressionOptions &opts)
+{
+  return [opts](palace::Table &actual, palace::Table &reference,
+                const std::filesystem::path &path)
+  {
+    palace::test::CompareCSVFiles(actual, reference, opts);
+    const auto capacitance = ReadSensitivities(path).at("Capacitance");
+    CHECK(capacitance.at("Unit") == "F");
+    REQUIRE(capacitance.at("Terminals") == nlohmann::json({1, 2}));
+    const auto &C = capacitance.at("Value");
+    const auto &derivatives = capacitance.at("Derivatives");
+    const double h = 1.0e-6;  // m
+    const auto Cp = SpheresCapacitance(0.01 + h, 0.02, 0.05),
+               Cm = SpheresCapacitance(0.01 - h, 0.02, 0.05);
+    const std::array<double, 3> rtol = {0.01, 0.06, 0.1};
+    const std::array<std::pair<int, int>, 3> entries = {{{0, 0}, {0, 1}, {1, 1}}};
+    for (std::size_t k = 0; k < 3; k++)
+    {
+      const int i = entries[k].first, j = entries[k].second;
+      const double Cij = C[i][j];
+      const double dC_da = (Cp[k] - Cm[k]) / (2.0 * h) / 100.0;  // F/cm
+      const double radial = derivatives.at("radius_a")[i][j];
+      INFO("C[" << i + 1 << "][" << j + 1 << "] = " << Cij << " F, dC/da = " << radial
+                << " F/cm, analytic " << dC_da << " F/cm");
+      CHECK_THAT(derivatives.at("dilation")[i][j].get<double>(),
+                 Catch::Matchers::WithinRel(Cij, 1.0e-8));
+      CHECK(std::abs(derivatives.at("tx")[i][j].get<double>()) <= 1.0e-8 * std::abs(Cij));
+      CHECK_THAT(derivatives.at("Materials[1].Permittivity")[i][j].get<double>(),
+                 Catch::Matchers::WithinRel(Cij, 1.0e-12));
+      CHECK_THAT(radial, Catch::Matchers::WithinRel(dC_da, rtol[k]));
+    }
+  };
+}
+
+// The design velocities of the cylinder cavity case, in cm: translations, rotations about
+// x and z, and the fields (x, y, 0) and (0, 0, z), which scale its radius and height.
+std::function<void(const palace::IoData &)> CylinderVelocities()
+{
+  using Point = std::array<double, 3>;
+  return WriteVelocities({{"tx", TranslationX},
+                          {"ty", TranslationY},
+                          {"tz", TranslationZ},
+                          {"rx", [](const Point &x) { return Point{0.0, -x[2], x[1]}; }},
+                          {"rz", [](const Point &x) { return Point{-x[1], x[0], 0.0}; }},
+                          {"radial", [](const Point &x) { return Point{x[0], x[1], 0.0}; }},
+                          {"axial", [](const Point &x) { return Point{0.0, 0.0, x[2]}; }}});
+}
+
+// Check the sensitivities of the cylinder cavity case, next to eig.csv: zero for
+// translations and rotations, and the derivatives of the frequencies of TM010 and TM011 and
+// the quality factor of TM010 with respect to the radius, the height and the material
+// properties against their analytic values, to the discretization error.
+palace::test::CustomCheck
+TestCylinderSensitivity(const palace::test::RegressionOptions &opts)
+{
+  return [opts](palace::Table &actual, palace::Table &reference,
+                const std::filesystem::path &path)
+  {
+    palace::test::CompareCSVFiles(actual, reference, opts);
+    const auto sensitivities = ReadSensitivities(path);
+
+    // The cavity has radius a = 2.74 cm and height d = 5.48 cm along z, a dielectric with
+    // relative permittivity 2.08, and walls of surface resistance Rs.
+    const double a = 2.74, d = 5.48, eps_r = 2.08, tan_delta = 4.0e-4, Rs = 0.0184;
+    const double B = palace::electromagnetics::c0_ * 1.0e-7 / std::sqrt(eps_r) /
+                     (2.0 * std::numbers::pi);  // GHz cm
+    const double eta = palace::electromagnetics::Z0_ / std::sqrt(eps_r);
+    const double x01 = 2.404825557695773;
+    // TM010 and TM011 are modes 1 and 4.
+    for (const auto &entry : {std::pair{"Frequency", 0}, std::pair{"Frequency", 3},
+                              std::pair{"QualityFactor", 0}})
+    {
+      const char *quantity = entry.first;
+      const int m = entry.second;
+      const auto &data = sensitivities.at(quantity);
+      const auto &derivatives = data.at("Derivatives");
+      const double value = data.at("Value")[m];
+      const auto D = [&](const char *name)
+      { return derivatives.at(name)[m].get<double>(); };
+      // Rigid motions leave the cavity unchanged.
+      for (const auto *name : {"tx", "ty", "tz", "rx", "rz"})
+      {
+        INFO(quantity << " of mode " << m + 1 << ", " << name << ": " << D(name));
+        CHECK(std::abs(D(name)) <= 1.0e-8 * std::abs(value));
+      }
+
+      const double kd = (m == 0) ? 0.0 : std::numbers::pi / d, ka = x01 / a;
+      double radial_ref, axial_ref, rtol;
+      if (std::string(quantity) == "Frequency")
+      {
+        // f = B √(ka² + kd²) for TM01p, with ka = x01 / a and kd = p π / d, and f ∝ 1 /
+        // √(με) up to the small effect of the impedance of the walls.
+        const double f = B * std::sqrt(ka * ka + kd * kd);
+        radial_ref = -f * ka * ka / (ka * ka + kd * kd);
+        axial_ref = -f * kd * kd / (ka * ka + kd * kd);
+        rtol = 5.0e-3;
+        for (const auto *name : {"Materials[1].Permittivity", "Materials[1].Permeability"})
+        {
+          CHECK_THAT(D(name), Catch::Matchers::WithinRel(-0.5 * value, 1.0e-6));
+        }
+      }
+      else
+      {
+        // 1 / Q = 1 / Qc + tan δ for TM010, with Qc = x01 η / (2 Rs (1 + a / d)) and
+        // η = √(μ / ε).
+        const double Qc = x01 * eta / (2.0 * Rs * (1.0 + a / d)),
+                     s = value * value / Qc * (a / d) / (1.0 + a / d);
+        radial_ref = -s;
+        axial_ref = s;
+        rtol = 1.0e-2;
+        CHECK_THAT(D("Materials[1].LossTan"),
+                   Catch::Matchers::WithinRel(-value * value * tan_delta, 1.0e-5));
+        CHECK_THAT(D("Materials[1].Permittivity"),
+                   Catch::Matchers::WithinRel(-0.5 * value * value / Qc, rtol));
+        CHECK_THAT(D("Materials[1].Permeability"),
+                   Catch::Matchers::WithinRel(0.5 * value * value / Qc, rtol));
+      }
+      INFO(quantity << " of mode " << m + 1 << ": value " << value << ", radial "
+                    << D("radial") << " (analytic " << radial_ref << "), axial "
+                    << D("axial") << " (analytic " << axial_ref << ")");
+      CHECK_THAT(D("radial"), Catch::Matchers::WithinRel(radial_ref, rtol));
+      if (axial_ref == 0.0)
+      {
+        CHECK(std::abs(D("axial")) <= 1.0e-6 * std::abs(value));
+      }
+      else
+      {
+        CHECK_THAT(D("axial"), Catch::Matchers::WithinRel(axial_ref, rtol));
+      }
+    }
+  };
+}
+
+// The design velocities of the rings case, in μm: a dilation, translations, and the radius
+// of the inner ring, of radius r_a = 10 μm and width w = 1 μm in z = 0: a unit radial
+// displacement within 1.5 μm of its center line, 0 beyond 6 μm, which keeps its width.
+std::function<void(const palace::IoData &)> RingsVelocities()
+{
+  using Point = std::array<double, 3>;
+  return WriteVelocities(
+      {{"dilation", Dilation},
+       {"tx", TranslationX},
+       {"ty", TranslationY},
+       {"tz", TranslationZ},
+       {"radius_a", [](const Point &x)
+        {
+          const double r = std::hypot(x[0], x[1]),
+                       psi = std::clamp((6.0 - std::hypot(r - 10.0, x[2])) / 4.5, 0.0, 1.0);
+          return (r > 0.0) ? Point{psi * x[0] / r, psi * x[1] / r, 0.0}
+                           : Point{0.0, 0.0, 0.0};
+        }}});
+}
+
+// Check the sensitivities of the rings case, next to terminal-M.csv: zero for translations,
+// M for a dilation (at fixed currents, an inductance scales with length) and for a relative
+// change of the permeability, and the derivatives of M_aa and M_ab with respect to the
+// radius of the inner ring against the analytic ones, to the discretization error.
+palace::test::CustomCheck TestRingsSensitivity(const palace::test::RegressionOptions &opts)
+{
+  return [opts](palace::Table &actual, palace::Table &reference,
+                const std::filesystem::path &path)
+  {
+    palace::test::CompareCSVFiles(actual, reference, opts);
+    const auto inductance = ReadSensitivities(path).at("Inductance");
+    CHECK(inductance.at("Unit") == "H");
+    REQUIRE(inductance.at("Terminals") == nlohmann::json({1, 2}));
+    const auto &M = inductance.at("Value");
+    const auto &derivatives = inductance.at("Derivatives");
+    const double mu0 = palace::electromagnetics::mu0_, ra = 10.0e-6, rb = 100.0e-6,
+                 w = 1.0e-6;
+    const std::array<double, 2> dM_dra = {mu0 * (std::log(16.0 * ra / w) - 0.75),
+                                          mu0 * std::numbers::pi * ra / rb};  // H/m
+    const std::array<double, 2> rtol = {0.05, 0.03};
+    const std::array<std::pair<int, int>, 3> entries = {{{0, 0}, {0, 1}, {1, 1}}};
+    for (std::size_t k = 0; k < 3; k++)
+    {
+      const int i = entries[k].first, j = entries[k].second;
+      const double Mij = M[i][j];
+      const auto D = [&](const char *name)
+      { return derivatives.at(name)[i][j].get<double>(); };
+      INFO("M[" << i + 1 << "][" << j + 1 << "] = " << Mij
+                << " H, dM/dr_a = " << D("radius_a") * 1.0e6 << " H/m");
+      for (const auto *name : {"tx", "ty", "tz"})
+      {
+        CHECK(std::abs(D(name)) <= 1.0e-8 * std::abs(Mij));
+      }
+      // The shares of the sources b_ieᵀ A_j sum to M_ij to the tolerance of the solves.
+      CHECK_THAT(D("dilation"), Catch::Matchers::WithinRel(Mij, 1.0e-6));
+      CHECK_THAT(D("Materials[1].Permeability"), Catch::Matchers::WithinRel(Mij, 1.0e-10));
+      if (k < 2)
+      {
+        CHECK_THAT(D("radius_a") * 1.0e6, Catch::Matchers::WithinRel(dM_dra[k], rtol[k]));
+      }
+    }
+  };
+}
+
 palace::test::CustomCheck TestWavePortLossless(double rtol, double atol = 1.0e-16)
 {
   return [rtol, atol](palace::Table &actual, palace::Table &reference,
@@ -2395,6 +2770,22 @@ TEST_CASE("spheres", "[Serial][Parallel][GPU][Regression]")
   palace::test::RunRegressionCase("spheres", "spheres.json", "", opts);
 }
 
+// The spheres at second order, with the sensitivities of the capacitances (see
+// TestSpheresSensitivity).
+TEST_CASE("spheres_sensitivity", "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 1.0e-4;
+  opts.atol = 1.0e-16;
+  opts.excluded_columns = {"Maximum", "Minimum"};
+  opts.paraview_fields = false;
+  opts.sensitivity = true;
+  opts.custom_checks["terminal-C.csv"] = TestSpheresSensitivity(opts);
+  opts.prepare = SpheresVelocities();
+  palace::test::RunRegressionCase("spheres_sensitivity", "spheres_sensitivity.json",
+                                  "spheres_sensitivity", opts);
+}
+
 TEST_CASE("rings", "[Serial][Parallel][GPU][Regression]")
 {
   palace::test::RegressionOptions opts;
@@ -2403,6 +2794,22 @@ TEST_CASE("rings", "[Serial][Parallel][GPU][Regression]")
   opts.excluded_columns = {"Maximum", "Minimum"};
   opts.linear_solver_policy = force_default_solver;
   palace::test::RunRegressionCase("rings", "rings.json", "", opts);
+}
+
+// The rings with the sensitivities of their inductances (see TestRingsSensitivity).
+TEST_CASE("rings_sensitivity", "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 1.0e-4;
+  opts.atol = 1.0e-16;
+  opts.excluded_columns = {"Maximum", "Minimum"};
+  opts.linear_solver_policy = force_default_solver;
+  opts.paraview_fields = false;
+  opts.sensitivity = true;
+  opts.custom_checks["terminal-M.csv"] = TestRingsSensitivity(opts);
+  opts.prepare = RingsVelocities();
+  palace::test::RunRegressionCase("rings_sensitivity", "rings_sensitivity.json",
+                                  "rings_sensitivity", opts);
 }
 
 // The rings with a natural far field (PEC only on the planar rings): the constant field
@@ -3047,6 +3454,24 @@ TEST_CASE("cylinder_cavity_impedance_conductivity_slp",
   palace::test::RunRegressionCase("cylinder", "cavity_impedance_conductivity_slp.json",
                                   "cavity_impedance_conductivity_slp", opts);
 }
+
+// The cylinder cavity with impedance walls, with the sensitivities of its eigenmodes (see
+// TestCylinderSensitivity).
+TEST_CASE("cylinder_cavity_sensitivity", "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 1.0e-4;
+  opts.atol = 1.0e-16;
+  opts.excluded_columns = eigen_excluded;
+  opts.skip_rowcount = true;
+  opts.paraview_fields = false;
+  opts.sensitivity = true;
+  opts.custom_checks["eig.csv"] = TestCylinderSensitivity(opts);
+  opts.prepare = CylinderVelocities();
+  palace::test::RunRegressionCase("cylinder", "cavity_sensitivity.json",
+                                  "cavity_sensitivity", opts);
+}
+
 TEST_CASE("cylinder_waveguide", "[Serial][Parallel][GPU][Regression]")
 {
   palace::test::RegressionOptions opts;
@@ -3130,6 +3555,20 @@ TEST_CASE("cylinder_driven_wave_tm_floquet", "[Serial][Parallel][GPU][Regression
                                   "driven_wave_tm_floquet", opts);
 }
 
+// The same guide in an adaptive sweep, whose reduced model has the modal correction g u wᵀ
+// with the phase of the wave vector.
+TEST_CASE("cylinder_driven_wave_tm_floquet_adaptive", "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.paraview_fields = false;
+  opts.unstored_files = {"domain-E.csv", "error-indicators.csv"};
+  opts.custom_checks["port-S.csv"] = TestWavePortMatchedGuide(
+      [](double k) { return std::sqrt(2.08 * k * k - std::pow(2.404826 / 2.74e-2, 2)); },
+      5.48e-2, -50.0, 2.0e-2);
+  palace::test::RunRegressionCase("cylinder", "driven_wave_tm_floquet_adaptive.json",
+                                  "driven_wave_tm_floquet_adaptive", opts);
+}
+
 // A uniform PEC guide, W x H x L = 1 x 0.4 x 1 m, at 0.5 GHz, between two wave ports, with
 // μ = diag(μx, μy, μz) = diag(2, 3, 1): the port mode with E along y has kₙ² = μx (k² -
 // (π/W)²/μz), the propagation constant of μy without the rotation of μ⁻¹ in the plane of
@@ -3209,6 +3648,21 @@ TEST_CASE("rectangular_guide_driven_floquet_lumped", "[Serial][Parallel][GPU][Re
                          "port-Z.csv"};
   palace::test::RunRegressionCase("rectangular_guide", "driven_floquet_lumped.json",
                                   "floquet_lumped", opts);
+}
+
+// The same in an adaptive sweep, where the source of the lumped port is assembled at each
+// frequency. The reference is the result of a uniform sweep without the wave vector.
+TEST_CASE("rectangular_guide_driven_floquet_lumped_adaptive",
+          "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 1.0e-3;
+  opts.paraview_fields = false;
+  opts.unstored_files = {"domain-E.csv", "error-indicators.csv", "port-I.csv",
+                         "port-Z.csv"};
+  palace::test::RunRegressionCase("rectangular_guide",
+                                  "driven_floquet_lumped_adaptive.json",
+                                  "floquet_lumped_adaptive", opts);
 }
 
 // A uniform guide, W x H x L = 1 x 0.5 x 2 m, between PEC plates y = 0 and y = H, with
@@ -3603,6 +4057,23 @@ TEST_CASE("iris_filter_wave_eigen", "[Serial][Parallel][Regression]")
   palace::test::RunRegressionCase("iris_filter", "wave_eigen.json", "wave_eigen", opts);
 }
 
+// The same guide with a Floquet wave vector, which is only a change of gauge without
+// periodic boundaries, so that the reference is that of iris_filter_wave_eigen. Without the
+// phase of the wave vector in the modal correction at complex frequency, Q is 21.8 instead
+// of 22.4.
+TEST_CASE("iris_filter_wave_eigen_floquet", "[Serial][Parallel][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 1.0e-3;
+  opts.atol = 1.0e-16;
+  opts.excluded_columns = eigen_excluded;
+  opts.unstored_files = {"domain-E.csv", "error-indicators.csv"};
+  opts.skip_rowcount = true;
+  opts.paraview_fields = false;
+  palace::test::RunRegressionCase("iris_filter", "wave_eigen_floquet.json",
+                                  "wave_eigen_floquet", opts);
+}
+
 // Circuit synthesis of the two-port iris-coupled slab-loaded guide (hybrid/LSM port, W
 // rank>=2). The inductive irises make the cavity a strongly-coupled |S21| resonance, so the
 // greedy real-frequency samples capture the pole and the synthesized root reproduces the
@@ -3734,6 +4205,36 @@ TEST_CASE("dielectric_grating_adaptive", "[Serial][Parallel][GPU][Regression]")
   opts.custom_checks["port-floquet-S.csv"] = TestFloquetSParams(1.0e-3, 1.0e-4, true);
   palace::test::RunRegressionCase("dielectric_grating", "dielectric_grating_adaptive.json",
                                   "adaptive", opts);
+}
+
+// The cell of dielectric_grating_uniform on a structured hexahedral mesh at 12 GHz (the
+// specular orders and the orders (+-1, 0)), with a total-field region |z| < 1 cm around the
+// bar, illuminated at 30 deg from below in TE by its Floquet port 1 (excitation 1) and by a
+// plane wave (excitation 3), and from above in TM by its Floquet port 2 (excitation 2) and
+// by a plane wave (excitation 4). The polarizations of the plane waves are along the TE and
+// TM unit vectors of the ports. The S-parameters of the plane waves are normalized to them,
+// and agree with those of the port excitations to the discretization error of the incident
+// field (below 2e-3 here); all satisfy the power balance.
+TEST_CASE("dielectric_grating_planewave", "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 1.0e-3;
+  opts.atol = 1.0e-16;
+  opts.excluded_columns = {"Maximum", "Minimum"};
+  opts.paraview_fields = false;
+  auto check_ref = TestFloquetSParams(opts.rtol, opts.atol);
+  auto check_te = TestFloquetPlaneWave(1, 3, 2.0e-3);
+  auto check_tm = TestFloquetPlaneWave(2, 4, 2.0e-3);
+  opts.custom_checks["port-floquet-S.csv"] =
+      [check_ref, check_te, check_tm](palace::Table &actual, palace::Table &reference,
+                                      const std::filesystem::path &path)
+  {
+    check_ref(actual, reference, path);
+    check_te(actual, reference, path);
+    check_tm(actual, reference, path);
+  };
+  palace::test::RunRegressionCase("dielectric_grating", "dielectric_grating_planewave.json",
+                                  "planewave", opts);
 }
 
 // Mixed Floquet + lumped/wave port S-parameter tests: all port families share the unit
@@ -4304,6 +4805,78 @@ TEST_CASE("farfield_interior", "[Serial][Parallel][GPU][Regression]")
                                   "farfield_interior", opts);
 }
 
+// The lossless slab of floquet_dielectric_slab_lossless (eps_r = 4, 5 mm thick, in a
+// periodic cell of 4 cm x 1 cm) under a TE plane wave at 30 deg incidence at 2 GHz, with
+// the slab as the total-field region and Floquet ports at both ends. The far field of the
+// scattered field on the two port faces gives the amplitude of each order in the direction
+// it propagates, |E_mn| = lambda |r E| / (A cos theta_mn): the reflected order from the
+// face below the slab, and the scattered part of the transmitted order (the transmitted
+// wave less the incident one) from the face above it, both against the Fresnel solution.
+// This checks the Floquet phase of the far field through a solve. The Floquet port
+// S-parameters, normalized to the plane wave, are the Fresnel reflection and transmission
+// with the phase of the vacuum between the slab and the ports, 3.75 cm on each side.
+TEST_CASE("farfield_planewave_slab", "[Serial][Parallel][GPU][Regression]")
+{
+  constexpr std::complex<double> imaginary{0.0, 1.0};
+  const double frequency = 2.0e9, c0 = 299792458.0, wavelength = c0 / frequency;
+  const double k0 = 2.0 * std::numbers::pi / wavelength, n = 2.0, d = 0.005;
+  const double area = 0.04 * 0.01, theta = std::numbers::pi / 6.0, gap = 0.0375;
+  const double cos_1 = std::cos(theta),
+               cos_2 = std::sqrt(1.0 - std::pow(std::sin(theta) / n, 2));
+  const double r_12 = (cos_1 - n * cos_2) / (cos_1 + n * cos_2);  // TE
+  const auto q = std::exp(-imaginary * k0 * n * d * cos_2);
+  const auto denominator = 1.0 - r_12 * r_12 * q * q;
+  const auto reflection = r_12 * (1.0 - q * q) / denominator;
+  const auto transmission = (1.0 + r_12) * (1.0 - r_12) * q / denominator;
+  palace::test::RegressionOptions opts;
+  opts.paraview_fields = false;
+  opts.unstored_files = {"domain-E.csv", "error-indicators.csv"};
+  opts.custom_checks["farfield-rE.csv"] =
+      [=](palace::Table &actual, palace::Table &, const std::filesystem::path &)
+  {
+    REQUIRE(actual.n_rows() == 2);
+    REQUIRE(actual.n_cols() == 10);
+    const auto scattered = transmission - std::exp(-imaginary * k0 * cos_1 * d);
+    for (std::size_t row = 0; row < 2; row++)
+    {
+      const double theta_mn = actual[2].data[row] * std::numbers::pi / 180.0;
+      INFO("theta = " << actual[2].data[row] << " deg");
+      double rE = 0.0;
+      for (std::size_t col = 4; col < 10; col++)
+      {
+        rE += std::pow(actual[col].data[row], 2);
+      }
+      const double amplitude =
+          wavelength * std::sqrt(rE) / (area * std::abs(std::cos(theta_mn)));
+      const double expected =
+          std::abs((theta_mn < 0.5 * std::numbers::pi) ? scattered : reflection);
+      CHECK_THAT(amplitude, Catch::Matchers::WithinRel(expected, 1.0e-3));
+    }
+  };
+  // The TE unit vector k_t x n of port 2, whose outward normal is +z, is opposite to that
+  // of port 1, so the transmitted TE amplitude is -t. The TM channels vanish.
+  opts.custom_checks["port-floquet-S.csv"] =
+      [=](palace::Table &actual, palace::Table &, const std::filesystem::path &)
+  {
+    REQUIRE(actual.n_rows() == 1);
+    REQUIRE(actual.n_cols() == 9);
+    const auto vacuum = std::exp(-2.0 * imaginary * k0 * cos_1 * gap);
+    for (std::size_t col = 1; col + 1 < actual.n_cols(); col += 2)
+    {
+      const auto &header = actual[col].header_text;
+      INFO("Floquet channel: " << header);
+      const auto S = std::polar(std::pow(10.0, actual[col].data[0] / 20.0),
+                                actual[col + 1].data[0] * std::numbers::pi / 180.0);
+      const auto expected = (header == "|S[P1(0;0)TE][1]| (dB)")   ? reflection * vacuum
+                            : (header == "|S[P2(0;0)TE][1]| (dB)") ? -transmission * vacuum
+                                                                   : std::complex<double>{};
+      CHECK(std::abs(S - expected) < 1.0e-4);
+    }
+  };
+  palace::test::RunRegressionCase("dielectric_slab", "farfield_planewave.json",
+                                  "farfield_planewave", opts);
+}
+
 // Plane wave scattering by a coated sphere (examples/rcs_coated_sphere): PEC core of radius
 // 5 cm with a lossy magnetic coating (eps_r = 4, mu_r = 2, sigma = 0.5 S/m) to 7.5 cm,
 // plane wave of 1 V/m along +z polarized along +x at 600 MHz. The far field is checked
@@ -4401,6 +4974,39 @@ TEST_CASE("coaxial_matched", "[Serial][Parallel][GPU][Regression]")
   opts.atol = 1.0e-11;
   opts.excluded_columns = {"Maximum", "Minimum"};
   palace::test::RunRegressionCase("coaxial", "coaxial_matched.json", "matched", opts);
+}
+
+// Lossless coaxial line between an excited 1 pF lumped port and a 1 nH load. After the
+// pulse, E_elec + E_mag + E_cap + E_ind must be constant up to the discretization error.
+TEST_CASE("coaxial_lc", "[Serial][Parallel][GPU][Regression]")
+{
+  palace::test::RegressionOptions opts;
+  opts.rtol = 2.0e-2;
+  opts.atol = 1.0e-13;
+  opts.excluded_columns = {"Maximum", "Minimum"};
+  opts.custom_checks["domain-E.csv"] =
+      [opts](palace::Table &actual, palace::Table &reference, const std::filesystem::path &)
+  {
+    palace::test::CompareCSVFiles(actual, reference, opts);
+    double E_min = std::numeric_limits<double>::infinity(), E_max = 0.0;
+    for (std::size_t i = 0; i < actual.n_rows(); i++)
+    {
+      if (actual[0].data[i] < 0.45)  // t (ns): the pulse is still on
+      {
+        continue;
+      }
+      double E = 0.0;  // E_elec + E_mag + E_cap + E_ind
+      for (std::size_t k = 1; k < actual.n_cols(); k++)
+      {
+        E += actual[k].data[i];
+      }
+      E_min = std::min(E_min, E);
+      E_max = std::max(E_max, E);
+    }
+    CHECK(E_max > 0.0);
+    CHECK(E_max - E_min <= 1.0e-3 * E_max);
+  };
+  palace::test::RunRegressionCase("coaxial", "coaxial_lc.json", "lc", opts);
 }
 
 // Mixed lumped + wave port S-parameters (added in PR #743). Same tolerances as the
@@ -5735,11 +6341,14 @@ TEST_CASE("cavity2d_eigenmode_partial", "[Serial][Parallel][Regression]")
   opts.excluded_files = {"error-indicators.csv"};
   opts.linear_solver_policy = force_default_solver;
   opts.custom_checks["eig.csv"] =
-      [=](palace::Table &actual, palace::Table &reference, const std::filesystem::path &)
+      [=](palace::Table &actual, palace::Table &reference, const std::filesystem::path &csv)
   {
     // Fewer modes than requested converged, and all of them are written.
     CHECK(actual.n_rows() >= num_compared);
     CHECK(actual.n_rows() < num_requested);
+    std::ifstream meta(csv.parent_path() / "palace.json");
+    CHECK(nlohmann::json::parse(meta).at("ConvergenceFailures").at(0).at("Check") ==
+          "EigenmodeCount");
     auto col = [](palace::Table &t, const std::string &key)
     {
       for (std::size_t c = 0; c < t.n_cols(); ++c)

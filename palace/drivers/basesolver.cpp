@@ -16,13 +16,16 @@
 #include "models/materialoperator.hpp"
 #include "models/portexcitations.hpp"
 #include "models/postoperator.hpp"
+#include "models/postoperatorcsv.hpp"
 #include "models/surfacepostoperator.hpp"
+#include "models/waveportoperator.hpp"
 #include "utils/communication.hpp"
 #include "utils/dorfler.hpp"
 #include "utils/filesystem.hpp"
 #include "utils/geodata.hpp"
 #include "utils/iodata.hpp"
 #include "utils/memoryreporting.hpp"
+#include "utils/nodalfields.hpp"
 #include "utils/outputdir.hpp"
 #include "utils/timer.hpp"
 
@@ -135,6 +138,34 @@ void WriteMetadata(const fs::path &post_dir, const json &meta)
                   [&](std::ostream &fo) { fo << meta.dump(2) << '\n'; });
 }
 
+// Round a floating point number as the frequencies of the CSV files.
+json Round(const json &x)
+{
+  return x.is_number_float()
+             ? json(std::stod(fmt::format("{:.{}e}", x.get<double>(),
+                                          PrecIndexCol(ProblemType::DRIVEN))))
+             : x;
+}
+
+// Add an output to the entry of a check with the given "Tolerance" or "Reason".
+json &AddOutput(std::vector<json> &failures, const char *check, const json &output,
+                const char *key, const json &value)
+{
+  auto it = std::ranges::find_if(
+      failures, [&](const json &entry)
+      { return entry.at("Check") == check && entry.value(key, json()) == value; });
+  if (it == failures.end())
+  {
+    failures.push_back({{"Check", check}, {"Output", json::object()}, {key, value}});
+    it = std::prev(failures.end());
+  }
+  for (const auto &[column, x] : output.items())
+  {
+    (*it)["Output"][column].push_back(Round(x));
+  }
+  return *it;
+}
+
 // Map an MFEM geometry type to its lowercase JSON key used in the SavedAdaptedMesh block.
 const char *GeometryKey(mfem::Geometry::Type geom)
 {
@@ -237,10 +268,21 @@ BaseSolver::BaseSolver(const IoData &iodata, bool root, int size, int num_thread
                        const char *git_tag)
   : iodata(iodata), post_dir(iodata.problem.output), root(root)
 {
+  if (!iodata.sensitivity.velocities.empty())
+  {
+    design_velocities = std::make_unique<mesh::NodalFields>();
+  }
+
   // Initialize simulation metadata for this simulation.
   if (root)
   {
     json meta;
+    if (iodata.problem.type == ProblemType::DRIVEN && iodata.solver.driven.restart > 1 &&
+        fs::exists(post_dir / "palace.json"))
+    {
+      // The CSV files keep the rows of the previous run.
+      failures = LoadMetadata(post_dir).value("ConvergenceFailures", failures);
+    }
     if (git_tag)
     {
       meta["GitTag"] = std::string(git_tag);
@@ -254,8 +296,11 @@ BaseSolver::BaseSolver(const IoData &iodata, bool root, int size, int num_thread
       meta["Problem"]["OpenMPThreads"] = num_thread;
     }
     WriteMetadata(post_dir, meta);
+    SaveFailures();
   }
 }
+
+BaseSolver::~BaseSolver() = default;
 
 void BaseSolver::Preprocess(IoData &iodata, std::unique_ptr<mfem::Mesh> &smesh,
                             MPI_Comm comm) const
@@ -263,6 +308,17 @@ void BaseSolver::Preprocess(IoData &iodata, std::unique_ptr<mfem::Mesh> &smesh,
   if (!(iodata.model.Lc > 0.0))
   {
     iodata.model.Lc = mesh::ComputeReferenceLength(smesh, comm);
+    if (!iodata.sensitivity.empty() && smesh && smesh->Dimension() == 2 &&
+        (iodata.problem.type == ProblemType::ELECTROSTATIC ||
+         iodata.problem.type == ProblemType::MAGNETOSTATIC))
+    {
+      Mpi::Warning(
+          comm,
+          "In 2D, the capacitances and inductances depend on config[\"Model\"][\"Lc\"], "
+          "by default the largest extent of the mesh, which their sensitivities "
+          "hold fixed: set it for them to be those of simulations on morphed "
+          "meshes!\n");
+    }
   }
   iodata.NondimensionalizeInputs(smesh);
 }
@@ -395,12 +451,20 @@ void BaseSolver::SolveEstimateMarkRefine(std::vector<std::unique_ptr<Mesh>> &mes
       }
       const auto initial_elem_count = fine_mesh.GetGlobalNE();
       fine_mesh.GeneralRefinement(marked_elements, -1, refinement.max_nc_levels);
+      if (design_velocities)
+      {
+        design_velocities->Update();
+      }
       UpdateAfterMeshChange(*mesh.back());
       for (mfem::Array<int> extra;
            fine_mesh.Nonconforming() && AddMarkedElements(*mesh.back(), extra);
            extra.SetSize(0))
       {
         fine_mesh.GeneralRefinement(extra, -1, refinement.max_nc_levels);
+        if (design_velocities)
+        {
+          design_velocities->Update();
+        }
         UpdateAfterMeshChange(*mesh.back());
       }
       const auto final_elem_count = fine_mesh.GetGlobalNE();
@@ -412,7 +476,8 @@ void BaseSolver::SolveEstimateMarkRefine(std::vector<std::unique_ptr<Mesh>> &mes
 
     // Optionally rebalance and write the adapted mesh to file.
     {
-      const auto ratio_pre = mesh::RebalanceMesh(iodata, *mesh.back(), &mesh_counts);
+      const auto ratio_pre =
+          mesh::RebalanceMesh(iodata, *mesh.back(), &mesh_counts, design_velocities.get());
       if (ratio_pre > refinement.maximum_imbalance)
       {
         const auto ratio_post = mesh::GetImbalanceRatio(*mesh.back());
@@ -443,6 +508,7 @@ void BaseSolver::SolveEstimateMarkRefine(std::vector<std::unique_ptr<Mesh>> &mes
     // Solve + estimate.
     Mpi::Print("\nProceeding with solve/estimate iteration {}...\n", it + 1);
     const auto prev_ntdof = ntdof;
+    failures.clear();
     std::tie(indicators, ntdof) = Solve(mesh);
     if (!solve_converged_)
     {
@@ -467,7 +533,7 @@ void BaseSolver::SolveEstimateMarkRefine(std::vector<std::unique_ptr<Mesh>> &mes
   // for example with refinement boxes.
   if (refinement.save_adapt_mesh && it == 0)
   {
-    mesh::RebalanceMesh(iodata, *mesh.back(), &mesh_counts);
+    mesh::RebalanceMesh(iodata, *mesh.back(), &mesh_counts, design_velocities.get());
     mesh::CompleteMeshEntityCounts(*mesh.back(), mesh_counts);
     if (mesh_counts.valid)
     {
@@ -497,6 +563,40 @@ void BaseSolver::SolveEstimateMarkRefine(std::vector<std::unique_ptr<Mesh>> &mes
                   : ""));
 }
 
+void BaseSolver::AddFailure(const char *check, const json &output,
+                            const std::array<double, 2> &error_tol) const
+{
+  if (const auto &[error, tol] = error_tol; error != 0.0)
+  {
+    AddOutput(failures, check, output, "Tolerance", Round(tol))["Error"].push_back(
+        Round(error));
+  }
+}
+
+void BaseSolver::AddFailure(const char *check, const json &output, const char *reason) const
+{
+  AddOutput(failures, check, output, "Reason", reason);
+}
+
+void BaseSolver::AddFailure(const WavePortOperator &wave_port_op, json output) const
+{
+  for (const auto &[idx, data] : wave_port_op)
+  {
+    output["WavePort"] = idx;
+    AddFailure("WavePortLinearSolve", output, data.failure);
+  }
+}
+
+void BaseSolver::SaveFailures() const
+{
+  if (root && !failures.empty())
+  {
+    json meta = LoadMetadata(post_dir);
+    meta["ConvergenceFailures"] = failures;
+    WriteMetadata(post_dir, meta);
+  }
+}
+
 void BaseSolver::SaveMetadata(const FiniteElementSpaceHierarchy &fespaces) const
 {
   const auto &fespace = fespaces.GetFinestFESpace();
@@ -523,6 +623,7 @@ void BaseSolver::SaveAdaptationIteration(int iteration, const fs::path &archive_
   {
     json meta = LoadMetadata(post_dir);
     meta["Problem"]["Iteration"] = iteration;
+    meta["ConvergenceFailures"] = failures;
     if (!archive_dir.empty())
     {
       // Update the archived copy before post_dir, which is the one readers poll.
