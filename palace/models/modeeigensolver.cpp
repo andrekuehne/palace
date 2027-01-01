@@ -208,6 +208,13 @@ void ModeEigenSolver::Init(MPI_Comm solver_comm)
 {
   nd_size = nd_fespace.GetTrueVSize();
   h1_size = h1_fespace.GetTrueVSize();
+  mu_eps_max = mat_op.GetMaxMuEpsilon();
+  {
+    const auto &c0_max = mat_op.GetLightSpeedMax();
+    double c_max = (c0_max.Size() > 0) ? c0_max.Max() : 0.0;
+    Mpi::GlobalMax(1, &c_max, nd_fespace.GetComm());
+    mu_eps_min = 1.0 / (c_max * c_max);
+  }
 
   // Build the frequency-independent block B matrix. Btn is real-only; Btt and the zero
   // H1 diagonal placeholder make up the rest.
@@ -266,7 +273,8 @@ void ModeEigenSolver::AssembleFrequencyDependent(std::complex<double> omega, dou
 }
 
 ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
-                                                    double sigma, bool last_mode_only)
+                                                    double sigma, bool last_mode_only,
+                                                    bool all_degenerate)
 {
   sigma_cached = sigma;
   omega_cached = omega;
@@ -421,7 +429,7 @@ ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
     direct_pc->SetCallerBlockForm(direct_pc_block_form);
     ksp->SetOperators(*opA, *direct_pc_op);
   }
-  FindModes();
+  FindModes(all_degenerate);
   const int num_conv = static_cast<int>(modes.size());
   if (real_frequency)
   {
@@ -443,7 +451,7 @@ ModeEigenSolver::SolveResult ModeEigenSolver::Solve(std::complex<double> omega,
   return {num_conv, sigma};
 }
 
-void ModeEigenSolver::FindModes()
+void ModeEigenSolver::FindModes(bool all_degenerate)
 {
   // Every exact solve starts from the same vector, so that its result depends on the
   // frequency and the shift only, not on the solves before it. Within a degenerate pair of
@@ -551,9 +559,9 @@ void ModeEigenSolver::FindModes()
         ComplexVector Bx(nd_size + h1_size);
         Bx.UseDevice(true);
         GetB().Mult(mode.x, Bx);
-        const auto r = GetReaction(known, Bx);
+        const auto r = GetReaction(known.x, known.lambda, Bx);
         GetB().Mult(known.x, Bx);
-        mode.x.Add(-r / GetReaction(known, Bx), known.x);
+        mode.x.Add(-r / GetReaction(known.x, known.lambda, Bx), known.x);
         linalg::Normalize(solver_comm, mode.x);
         mode.distance = std::max(mode.distance, known.distance);
       }
@@ -565,10 +573,18 @@ void ModeEigenSolver::FindModes()
     }
 
     // All modes which the solver finds before the first one of this solve are known. For
-    // more than one mode, this includes those which are degenerate with the last one.
+    // more than one mode, this includes those which are degenerate with the last one, but
+    // not all of those which the mesh separates from it.
     if (num_modes == 1 || NumFoundBefore(first) >= num_modes)
     {
-      break;
+      auto IsPartnerOfFirst = [&](const Mode &known)
+      {
+        return NumFoundBefore(known.lambda) < num_modes && IsNearlyDegenerate(known, first);
+      };
+      if (!all_degenerate || std::ranges::none_of(modes, IsPartnerOfFirst))
+      {
+        break;
+      }
     }
   }
 
@@ -607,23 +623,197 @@ bool ModeEigenSolver::IsDegenerate(std::complex<double> l1, std::complex<double>
   return std::abs(l1 - l2) <= 10.0 * eig_tol * std::abs(l2);
 }
 
-std::complex<double> ModeEigenSolver::GetReaction(const Mode &mode,
-                                                  const ComplexVector &Bx) const
+bool ModeEigenSolver::IsNearlyDegenerate(const Mode &mode,
+                                         std::complex<double> lambda) const
+{
+  // The mesh shifts kₙ² of a mode by a part of its squared cutoff wavenumber, and by less
+  // than that splits modes which are degenerate by symmetry. The tolerance covers the first
+  // modes of circular and square guides on coarse irregular meshes of order 1, and is below
+  // the distance of modes which are close by chance: 0.005 for TE41 and TE12 of a circular
+  // guide.
+  constexpr double tol = 3.0e-3;
+  return IsDegenerate(mode.lambda, lambda) ||
+         std::abs(1.0 / mode.lambda - 1.0 / lambda) <= tol * GetSquaredCutoff(mode);
+}
+
+double ModeEigenSolver::GetSquaredCutoff(const Mode &mode) const
+{
+  // The distance of kₙ² to ω²με of the materials, but not to that of a small insert of a
+  // high με. For a cross-section of size L, kₙ² = L⁻² f(ω²L²), so ω² ∂kₙ²/∂ω² - kₙ² is how
+  // much it changes with L⁻². The bound with the lowest με is for modes close to TEM: their
+  // kₙ² hardly depends on the size, but on the shape of the fields in different materials.
+  const auto kn2 = -sigma_cached - 1.0 / mode.lambda;
+  const double omega2 = std::norm(omega_cached);
+  const double k2_max =
+      omega2 * std::max(mu_eps_max, mat_op.GetFrequencyDependentMaxMuEpsilon(omega_cached));
+  ComplexVector Bx(nd_size + h1_size);
+  Bx.UseDevice(true);
+  GetB().Mult(mode.x, Bx);
+  const auto slope =
+      GetSlopeProduct(mode.x, mode.lambda, mode.x) / GetReaction(mode.x, mode.lambda, Bx);
+  return std::min(std::abs(k2_max - kn2), std::max(std::abs(omega2 * slope - kn2),
+                                                   omega2 * mu_eps_min + std::abs(kn2)));
+}
+
+std::vector<std::vector<int>> ModeEigenSolver::GetDegenerateGroups() const
+{
+  MFEM_VERIFY(!reduced_model->HasSolution(),
+              "Groups of degenerate modes are only available for exact mode solves!");
+  // Two modes whose propagation constants are about to merge, at the frequency from which
+  // on they are a pair of complex modes, have almost the same field, and no combination of
+  // them is a mode. The solver tells them apart, other than modes which are degenerate for
+  // it.
+  auto HaveSameField = [&](const Mode &a, const Mode &b)
+  {
+    return !IsDegenerate(a.lambda, b.lambda) &&
+           std::norm(GetInnerProduct(a.x, b.x)) >
+               0.25 * std::abs(GetInnerProduct(a.x, a.x) * GetInnerProduct(b.x, b.x));
+  };
+  std::vector<std::vector<int>> groups;
+  std::vector<bool> grouped(modes.size(), false);
+  for (std::size_t i = 0; i < modes.size(); i++)
+  {
+    if (grouped[i])
+    {
+      continue;
+    }
+    std::vector<int> group = {static_cast<int>(i)};
+    for (std::size_t j = i + 1; j < modes.size(); j++)
+    {
+      if (!grouped[j] && IsNearlyDegenerate(modes[i], modes[j].lambda) &&
+          std::ranges::none_of(group,
+                               [&](int k) { return HaveSameField(modes[k], modes[j]); }))
+      {
+        grouped[j] = true;
+        group.push_back(static_cast<int>(j));
+      }
+    }
+    if (group.size() > 1)
+    {
+      groups.push_back(std::move(group));
+    }
+  }
+  return groups;
+}
+
+ModeEigenSolver::GroupProducts
+ModeEigenSolver::GetProducts(const std::vector<int> &group) const
+{
+  // GetReaction depends on the eigenvalue of the mode through μ = -kₙ², which can have both
+  // signs within a group close to cutoff. Take the mean for all modes.
+  const auto n = static_cast<Eigen::Index>(group.size());
+  std::complex<double> mean = 0.0;
+  for (int i : group)
+  {
+    mean += 1.0 / modes[i].lambda / static_cast<double>(n);
+  }
+  GroupProducts products(n);
+  auto &[R, M, S, L] = products;
+  ComplexVector Bx(nd_size + h1_size);
+  Bx.UseDevice(true);
+  for (Eigen::Index j = 0; j < n; j++)
+  {
+    const auto &x = modes[group[j]].x;
+    GetB().Mult(x, Bx);
+    for (Eigen::Index i = 0; i < n; i++)
+    {
+      R(i, j) = GetReaction(modes[group[i]].x, 1.0 / mean, Bx);
+    }
+    // B x = [Btt eₜ; Btn eₜ], with Btn = (ν u, ∇ₜv).
+    opB->Mult(x, Bx);
+    for (Eigen::Index i = 0; i < n; i++)
+    {
+      const auto &xi = modes[group[i]].x;
+      L(i, j) = -linalg::Dot(solver_comm, Bx, xi);
+      M(i, j) = GetInnerProduct(xi, x);
+      S(i, j) = GetSlopeProduct(xi, 1.0 / mean, x);
+    }
+  }
+  L += M;
+
+  // For TEM modes, both the cutoff and the longitudinal field are zero up to roundoff.
+  const double cutoff2 =
+      GetSquaredCutoff(modes[group[0]]) + 1.0e-3 * std::norm(omega_cached) * mu_eps_max;
+  R = (0.5 * (R + R.transpose())).eval();
+  S = (0.5 * (S + S.transpose())).eval();
+  L = (0.5 / cutoff2 * (L + L.adjoint())).eval();
+  return products;
+}
+
+std::complex<double> ModeEigenSolver::GetInnerProduct(const ComplexVector &xi,
+                                                      const ComplexVector &xj) const
+{
+  ComplexVector Bx(nd_size + h1_size);
+  Bx.UseDevice(true);
+  opB->Mult(xj, Bx);
+  linalg::SetSubVector(Bx, nd_size, nd_size + h1_size, 0.0);
+  return linalg::Dot(solver_comm, Bx, xi);
+}
+
+void ModeEigenSolver::CombineModes(const std::vector<int> &group,
+                                   const Eigen::MatrixXcd &inner, const Eigen::MatrixXcd &C)
+{
+  const auto n = static_cast<Eigen::Index>(group.size());
+  Eigen::VectorXcd mu(n);
+  std::vector<ComplexVector> x(n);
+  for (Eigen::Index i = 0; i < n; i++)
+  {
+    mu(i) = 1.0 / modes[group[i]].lambda;
+    x[i] = modes[group[i]].x;
+  }
+  for (Eigen::Index j = 0; j < n; j++)
+  {
+    auto &mode = modes[group[j]];
+    const Eigen::VectorXcd share =
+        C.col(j).cwiseProduct(C.col(j).conjugate()).cwiseProduct(inner.diagonal());
+    mode.lambda = share.sum() / share.cwiseProduct(mu).sum();
+    mode.x = 0.0;
+    for (Eigen::Index i = 0; i < n; i++)
+    {
+      mode.x.Add(C(i, j), x[i]);
+    }
+    linalg::Normalize(solver_comm, mode.x);
+  }
+}
+
+std::complex<double> ModeEigenSolver::GetSlopeProduct(const ComplexVector &xi,
+                                                      std::complex<double> lambda,
+                                                      const ComplexVector &xj) const
+{
+  // The eigenvalue problem is (A + kₙ² B) x = 0, so yᵀ(∂A/∂ω² + ∂kₙ²/∂ω² B) x = 0 for the
+  // left eigenvector y of GetReaction.
+  ComplexVector Ax(nd_size + h1_size);
+  Ax.UseDevice(true);
+  Ax = 0.0;
+  for (const auto &component : mode_op_model->GetComponents())
+  {
+    if (component.type == mode_assembly::CoefficientType::OMEGA_SQUARED)
+    {
+      component.Ar->Mult(xj.Real(), Ax.Real());
+      component.Ar->Mult(xj.Imag(), Ax.Imag());
+    }
+  }
+  return -GetReaction(xi, lambda, Ax);
+}
+
+std::complex<double> ModeEigenSolver::GetReaction(const ComplexVector &x,
+                                                  std::complex<double> lambda,
+                                                  const ComplexVector &By) const
 {
   // For the mode [eₜ; ẽₙ], y = [μ eₜ; ẽₙ] is a left eigenvector for the eigenvalue
   // μ = -kₙ² = σ + 1/λ, as B = [Btt, 0; -Atnᵀ, 0].
-  ComplexVector y(mode.x);
+  ComplexVector y(x);
   y.UseDevice(true);
   y.Real().ReadWrite();  // Ensure memory is allocated on device before aliasing
   y.Imag().ReadWrite();
   Vector yr(y.Real(), 0, nd_size), yi(y.Imag(), 0, nd_size);
   yr.UseDevice(true);
   yi.UseDevice(true);
-  ComplexVector::AXPBY(sigma_cached + 1.0 / mode.lambda, yr, yi, 0.0, yr, yi);
+  ComplexVector::AXPBY(sigma_cached + 1.0 / lambda, yr, yi, 0.0, yr, yi);
   yr.SyncAliasMemory(y.Real());
   yi.SyncAliasMemory(y.Imag());
   y.Conj();
-  return linalg::Dot(solver_comm, Bx, y);
+  return linalg::Dot(solver_comm, By, y);
 }
 
 void ModeEigenSolver::SetSynthesisTol(double eig_tol_new, double ksp_tol_new)

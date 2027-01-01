@@ -2006,36 +2006,81 @@ TEST_CASE("WavePortOperator modes of degenerate pairs",
   }
 }
 
+// The circular guide of the cylinder example, straight along z, of radius a and length 2 a,
+// with the given wave ports on its ends, the attributes 2 and 3, and other boundaries.
+// Along the guide, its mesh turns about the axis and moves inside of the wall, so that the
+// two ends have different meshes, both without symmetry.
+struct CircularGuide
+{
+  static constexpr double epsilon_r = 2.08;
+  IoData iodata;
+  std::vector<std::unique_ptr<Mesh>> mesh;
+  std::unique_ptr<SpaceOperator> space_op;
+  double a;
+
+  static json MakeConfig(const json &ports, const json &boundaries)
+  {
+    const auto dir = fs::path(PALACE_TEST_DATA_DIR) / "regression" / "input" / "cylinder";
+    auto config = IoData::ParseAndValidate((dir / "driven_wave_tm.json").string().c_str());
+    config["Model"]["Mesh"] = (dir / "mesh" / "cylinder_prism.msh").string();
+    config["Problem"]["Output"] = "";
+    config["Solver"]["Order"] = 3;
+    config["Solver"]["Linear"] = {{"Type", "Default"},
+                                  {"KSPType", "GMRES"},
+                                  {"Tol", 1.0e-10},
+                                  {"MGMaxLevels", 1},
+                                  {"ComplexCoarseSolve", true}};
+    config["Boundaries"]["PEC"]["Attributes"] = {4};
+    config["Boundaries"]["WavePort"] = ports;
+    config["Boundaries"].update(boundaries);
+    return config;
+  }
+
+  CircularGuide(const json &ports, const json &boundaries = json::object())
+    : iodata(MakeConfig(ports, boundaries), /*print=*/false),
+      mesh(LoadScaleParMesh(iodata, Mpi::World())),
+      a(iodata.units.Nondimensionalize<Units::ValueType::LENGTH>(2.74e-2))
+  {
+    mfem::VectorFunctionCoefficient move(
+        3,
+        [this](const mfem::Vector &x, mfem::Vector &y)
+        {
+          const double angle = 0.4 * x(2) / a;
+          const double shift = 0.15 * a * (1.0 - (x(0) * x(0) + x(1) * x(1)) / (a * a));
+          y = x;
+          y(0) = std::cos(angle) * x(0) - std::sin(angle) * x(1) + shift;
+          y(1) = std::sin(angle) * x(0) + std::cos(angle) * x(1) - shift * x(2) / a;
+        });
+    mesh[0]->Get().Transform(move);
+    space_op = std::make_unique<SpaceOperator>(iodata, mesh);
+  }
+
+  double GetOmega(double freq) const
+  {
+    return 2.0 * std::numbers::pi *
+           iodata.units.Nondimensionalize<Units::ValueType::FREQUENCY>(freq);
+  }
+};
+
 // The wave ports for several modes of one face absorb each of these without reflection,
 // also a mode below cutoff, whose field decays to the other end of the guide. The circular
-// guide has the TE11 pair and TM01, which is below cutoff at the lower frequency. The two
-// ends have the pair in directions of their own.
+// guide has the TE11 pair and TM01, which is below cutoff at the lower frequency.
 TEST_CASE("WavePortOperator several modes on one face",
           "[waveportoperator][Serial][Parallel]")
 {
   const double freq = GENERATE(3.4, 2.6);
   const bool floquet = GENERATE(false, true);
   CAPTURE(freq, floquet);
-  const auto dir = fs::path(PALACE_TEST_DATA_DIR) / "regression" / "input" / "cylinder";
-  auto config = IoData::ParseAndValidate((dir / "driven_wave_tm.json").string().c_str());
-  config["Model"]["Mesh"] = (dir / "mesh" / "cylinder_prism.msh").string();
-  config["Problem"]["Output"] = "";
-  config["Solver"]["Order"] = 3;
-  config["Solver"]["Linear"] = {{"Type", "Default"},
-                                {"KSPType", "GMRES"},
-                                {"Tol", 1.0e-10},
-                                {"MGMaxLevels", 1},
-                                {"ComplexCoarseSolve", true}};
-  config["Boundaries"]["PEC"]["Attributes"] = {4};
+  json boundaries = json::object();
   if (floquet)
   {
-    config["Boundaries"]["Periodic"] = {{"FloquetWaveVector", {0.3, 0.2, 0.25}},
-                                        {"BoundaryPairs", json::array()}};
+    boundaries["Periodic"] = {{"FloquetWaveVector", {0.3, 0.2, 0.25}},
+                              {"BoundaryPairs", json::array()}};
   }
   // The first end lists its modes in the reverse order.
   constexpr int num_modes = 3;
   const std::vector<int> modes = {3, 2, 1, 1, 2, 3};
-  auto &ports = config["Boundaries"]["WavePort"] = json::array();
+  json ports = json::array();
   for (int i = 0; i < 2 * num_modes; i++)
   {
     ports.push_back({{"Index", i + 1},
@@ -2043,21 +2088,17 @@ TEST_CASE("WavePortOperator several modes on one face",
                      {"Mode", modes[i]},
                      {"Excitation", i + 1}});
   }
-  IoData iodata(config, /*print=*/false);
-  auto mesh_io = LoadScaleParMesh(iodata, Mpi::World());
-  SpaceOperator space_op(iodata, mesh_io);
-  const double omega = 2.0 * std::numbers::pi *
-                       iodata.units.Nondimensionalize<Units::ValueType::FREQUENCY>(freq);
-  const auto S = SolveWavePortSParameters(iodata, space_op, omega);
+  CircularGuide guide(ports, boundaries);
+  const double omega = guide.GetOmega(freq), a = guide.a;
+  const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op, omega);
 
   // The amplitude of each incident mode at the other end, |exp(-i kₙ L)|, with the zeros of
   // J1' and J0, the cutoff wavenumbers times the radius a, and L = 2 a.
-  const double epsilon_r = 2.08;
-  const double a = iodata.units.Nondimensionalize<Units::ValueType::LENGTH>(2.74e-2);
   for (int j = 0; j < 2 * num_modes; j++)
   {
     const double kc = (modes[j] < 3 ? 1.841184 : 2.404826) / a;
-    const double alpha = std::sqrt(std::max(kc * kc - epsilon_r * omega * omega, 0.0));
+    const double alpha =
+        std::sqrt(std::max(kc * kc - guide.epsilon_r * omega * omega, 0.0));
     for (int i = 0; i < 2 * num_modes; i++)
     {
       CAPTURE(i, j, S(i, j));
@@ -2071,11 +2112,235 @@ TEST_CASE("WavePortOperator several modes on one face",
   }
 }
 
+// Degenerate modes on a shared port face have a direction which does not depend on the
+// mesh, the frequency, or the number of processes: those of the two ends of a guide agree.
+// The tolerance 1e-9 of the mode solver is well below the splitting of the modes by the
+// mesh.
+TEST_CASE("WavePortOperator direction of degenerate modes",
+          "[waveportoperator][Serial][Parallel]")
+{
+  constexpr double radius = 2.74;
+  auto MakePorts = [](const std::vector<int> &modes, double eig_tol)
+  {
+    json ports = json::array();
+    for (int attr : {2, 3})
+    {
+      for (int mode : modes)
+      {
+        const auto idx = ports.size() + 1;
+        ports.push_back({{"Index", idx},
+                         {"Attributes", {attr}},
+                         {"Mode", mode},
+                         {"Excitation", idx},
+                         {"EigenTol", eig_tol}});
+      }
+    }
+    return ports;
+  };
+  // The path along the diameter at this angle between these parts of the radius.
+  auto GetPath = [](double angle, double start, double end)
+  {
+    const double x = radius * std::cos(angle), y = radius * std::sin(angle);
+    return json::array({{start * x, start * y, 0.0}, {end * x, end * y, 0.0}});
+  };
+  // The S-parameters of the modes at the first end, in the columns, for those at the other
+  // end, without the phase and decay of each along the guide. There is no reflection.
+  auto GetTransmission = [](CircularGuide &guide, double freq) -> Eigen::MatrixXcd
+  {
+    const double omega = guide.GetOmega(freq);
+    const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op, omega);
+    const auto n = S.rows() / 2;
+    Eigen::MatrixXcd T = S.bottomLeftCorner(n, n);
+    for (int j = 0; j < n; j++)
+    {
+      const auto kn = guide.space_op->GetWavePortOp().GetWavePortKn(j + 1, omega);
+      T.col(j) *= std::exp(std::complex<double>(0.0, 2.0 * guide.a) * kn);
+    }
+    CAPTURE(freq, S);
+    CHECK(S.topLeftCorner(n, n).cwiseAbs().maxCoeff() < 3.0e-3);
+    CHECK(S.bottomRightCorner(n, n).cwiseAbs().maxCoeff() < 3.0e-3);
+    return T;
+  };
+  SECTION("Global axes")
+  {
+    // The TE11 modes along x and y, at the first frequency below cutoff.
+    CircularGuide guide(MakePorts({1, 2}, 1.0e-9));
+    for (double freq : {1.8, 2.6, 3.4})
+    {
+      const auto T = GetTransmission(guide, freq);
+      CAPTURE(freq, T);
+      CHECK((T - Eigen::Matrix2cd::Identity()).cwiseAbs().maxCoeff() < 2.0e-3);
+    }
+
+    // Also between the cutoffs of the two modes at the first end, which the mesh separates,
+    // and where one of them propagates: here only without coupling to the other direction.
+    const double omega = guide.GetOmega(2.5);
+    double kc2 = 0.0;
+    for (int idx : {1, 2})
+    {
+      const auto kn = guide.space_op->GetWavePortOp().GetWavePortKn(idx, omega);
+      kc2 += 0.5 * (guide.epsilon_r * omega * omega - std::real(kn * kn));
+    }
+    const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op,
+                                            std::sqrt(kc2 / guide.epsilon_r));
+    CAPTURE(S);
+    CHECK(std::abs(S(1, 0)) < 0.05);
+    CHECK(std::abs(S(3, 0)) < 0.05);
+  }
+  SECTION("Voltage path")
+  {
+    // A path at the other end turns the TE11 modes there, also that of the second mode
+    // alone. The mode without a path is orthogonal, and positive along x, or along y if it
+    // has almost no field along x.
+    const auto [mode, angle, sign] = GENERATE(
+        table<int, double, double>({{1, std::numbers::pi / 6.0, 1.0}, {2, 0.2, -1.0}}));
+    auto ports = MakePorts({1, 2}, 1.0e-9);
+    ports[1 + mode]["VoltagePath"] = GetPath(angle, -1.0, 1.0);
+    CircularGuide guide(ports);
+    Eigen::Matrix2d T0;
+    T0.row(mode - 1) << std::cos(angle), std::sin(angle);
+    T0.row(2 - mode) << sign * std::sin(angle), -sign * std::cos(angle);
+    for (double freq : {1.8, 3.4})
+    {
+      const auto T = GetTransmission(guide, freq);
+      CAPTURE(mode, angle, freq, T);
+      CHECK((T - T0).cwiseAbs().maxCoeff() < 2.0e-3);
+    }
+  }
+  SECTION("Modes without a mean field")
+  {
+    // The TE21 modes, with the direction of a path from the axis at each end for the first
+    // one. The path gives the other one its direction too, but at 45 degrees no sign. The
+    // second one also warns if the first one has no wave port.
+    auto GetWarnings = [&](const json &ports, const std::function<void(CircularGuide &)> &f)
+    {
+      const std::string warning = "no mean electric field along a global axis";
+      CircularGuide guide(ports);
+      const auto out = test::CaptureStdout([&] { f(guide); });
+      int count = 0;
+      for (auto pos = out.find(warning); pos != std::string::npos;
+           pos = out.find(warning, pos + 1))
+      {
+        count++;
+      }
+      return Mpi::Root(Mpi::World()) ? count : -1;
+    };
+    auto Prepare = [](CircularGuide &guide)
+    {
+      for (double freq : {3.4, 4.2})  // Below and above cutoff
+      {
+        guide.space_op->GetWavePortOp().PrepareFrequency(guide.GetOmega(freq));
+      }
+    };
+    auto ports = MakePorts({4, 5}, 1.0e-9);
+    const auto other_ports = MakePorts({1, 5}, 1.0e-9);
+    for (const auto &no_path : {ports, other_ports})
+    {
+      // One warning for each port face.
+      const int count = GetWarnings(no_path, Prepare);
+      CHECK((count == 2 || count < 0));
+    }
+    const std::vector<double> angle = {0.2, 0.7};
+    ports[0]["VoltagePath"] = GetPath(angle[0], 0.0, 1.0);
+    ports[2]["VoltagePath"] = GetPath(angle[1], 0.0, 1.0);
+    std::vector<Eigen::MatrixXcd> transmission;
+    CHECK(GetWarnings(ports,
+                      [&](CircularGuide &guide)
+                      {
+                        for (double freq : {3.4, 4.2})
+                        {
+                          transmission.push_back(GetTransmission(guide, freq));
+                        }
+                      }) <= 0);
+    // The second mode is the first one turned by 45 degrees against the path at each end,
+    // by the sign convention of all modes.
+    const double c = std::cos(2.0 * (angle[1] - angle[0]));
+    const double d = std::sin(2.0 * (angle[1] - angle[0]));
+    for (const auto &T : transmission)
+    {
+      CAPTURE(T, c, d);
+      CHECK((T - Eigen::Matrix2d{{c, -d}, {d, c}}).cwiseAbs().maxCoeff() < 5.0e-3);
+    }
+    ports[2]["VoltagePath"] = GetPath(0.25 * std::numbers::pi, 0.0, 1.0);
+    const int count = GetWarnings(ports, Prepare);
+    CHECK((count == 1 || count < 0));
+  }
+  SECTION("TE and TM modes")
+  {
+    // The TM11 modes along x and y and the TE01 mode, which are degenerate. Below cutoff,
+    // the reactions of the TE and TM modes have opposite signs.
+    const double eig_tol = GENERATE(1.0e-9, 1.0e-4);
+    auto GetAzimuthalPath = [](double angle)
+    {
+      const double x = 0.5 * radius * std::cos(angle), y = 0.5 * radius * std::sin(angle);
+      return json::array(
+          {{x + 0.1 * y, y - 0.1 * x, 0.0}, {x - 0.1 * y, y + 0.1 * x, 0.0}});
+    };
+    auto ports = MakePorts({6, 7, 8}, eig_tol);
+    for (int i : {0, 3})
+    {
+      ports[i]["VoltagePath"] = GetPath(0.0, 0.0, 0.45);
+      ports[i + 1]["VoltagePath"] = GetPath(0.5 * std::numbers::pi, 0.0, 0.45);
+      ports[i + 2]["VoltagePath"] = GetAzimuthalPath(0.0);
+    }
+    CircularGuide guide(ports);
+    for (double freq : {4.4, 5.0})
+    {
+      const auto T = GetTransmission(guide, freq);
+      CAPTURE(freq, T);
+      CHECK((T - Eigen::Matrix3cd::Identity()).cwiseAbs().maxCoeff() < 2.0e-2);
+    }
+
+    // The TE01 mode has the strongest voltage along all azimuthal paths, and the TM11 modes
+    // have one too. A combination of both would differ between the ends.
+    ports = MakePorts({1, 6}, eig_tol);
+    ports[1]["VoltagePath"] = GetAzimuthalPath(0.0);
+    ports[3]["VoltagePath"] = GetAzimuthalPath(0.5 * std::numbers::pi);
+    CircularGuide other_guide(ports);
+    for (double freq : {4.4, 5.0})
+    {
+      const auto T = GetTransmission(other_guide, freq);
+      CAPTURE(freq, T);
+      CHECK((T - Eigen::Matrix2cd::Identity()).cwiseAbs().maxCoeff() < 2.0e-2);
+    }
+  }
+  SECTION("Modes without a wave port")
+  {
+    // The mode solver also finds the modes which are degenerate with the last one of a wave
+    // port, here the modes 7 and 8, since the last one is a combination of all of them.
+    std::vector<std::string> solver_types;
+#if defined(PALACE_WITH_SLEPC)
+    solver_types.emplace_back("SLEPc");
+#endif
+#if defined(PALACE_WITH_ARPACK)
+    solver_types.emplace_back("ARPACK");
+#endif
+    for (const auto &solver_type : solver_types)
+    {
+      auto ports = MakePorts({1, 6}, 1.0e-9);
+      for (auto &port : ports)
+      {
+        port["SolverType"] = solver_type;
+      }
+      CircularGuide guide(ports);
+      auto &wp_op = guide.space_op->GetWavePortOp();
+      wp_op.PrepareFrequency(guide.GetOmega(5.0));
+      for (int idx : {1, 3})
+      {
+        const auto groups = wp_op.GetPort(idx).GetModeSolver().GetDegenerateGroups();
+        CAPTURE(solver_type, idx, groups);
+        CHECK((groups.empty() ||  // On a process without unknowns of the port
+               std::ranges::find(groups, std::vector<int>{5, 6, 7}) != groups.end()));
+      }
+    }
+  }
+}
+
 // A straight guide along z with the cross-section 1 x height and with one layer of elements
 // for each entry of materials, which gives the material of an element from its center in
 // the cross-section, of these relative permittivities and loss tangents. The wave ports at
 // z = 0 have the modes from first_mode, those at the other end, if it is not shorted, the
-// same modes, and each has its own excitation.
+// same modes, and each has its own excitation. The first wave port can have a voltage path.
 struct InhomogeneousGuide
 {
   struct Options
@@ -2083,6 +2348,8 @@ struct InhomogeneousGuide
     int num_modes, first_mode = 1;
     bool shorted = false;
     double height = 0.8;
+    int ny = 4, order = 3;  // The number of elements along the height, and their order
+    json voltage_path = json();
   };
   static constexpr double dz = 0.25;
   IoData iodata;
@@ -2116,7 +2383,11 @@ struct InhomogeneousGuide
            {"Excitation", i + 1},
            {"EigenTol", 1.0e-9}});
     }
-    config["Solver"] = {{"Order", 3},
+    if (!options.voltage_path.is_null())
+    {
+      config["Boundaries"]["WavePort"][0]["VoltagePath"] = options.voltage_path;
+    }
+    config["Solver"] = {{"Order", options.order},
                         {"Driven", {{"Samples", {{{"Type", "Point"}, {"Freq", {1.0}}}}}}},
                         {"Linear",
                          {{"KSPType", "GMRES"},
@@ -2133,8 +2404,8 @@ struct InhomogeneousGuide
   {
     iodata.CheckConfiguration();
     const int nz = static_cast<int>(materials.size());
-    auto box = mfem::Mesh::MakeCartesian3D(4, 4, nz, mfem::Element::HEXAHEDRON, 1.0,
-                                           options.height, nz * dz);
+    auto box = mfem::Mesh::MakeCartesian3D(4, options.ny, nz, mfem::Element::HEXAHEDRON,
+                                           1.0, options.height, nz * dz);
     mfem::Vector center(3);
     for (int e = 0; e < box.GetNE(); e++)
     {
@@ -2185,6 +2456,61 @@ TEST_CASE("WavePortOperator several hybrid modes on one face",
                  WithinAbs(same_mode ? std::exp(kn.imag() * 2.0 * guide.dz) : 0.0, 1.0e-3));
     }
   }
+}
+
+// Different modes of a partly filled guide can have almost the same propagation constant at
+// a frequency, where they cross, or where two modes below cutoff are about to merge to a
+// pair of complex modes. They have no common direction: a voltage path there does not
+// combine them, and they arrive at the other end, without a path, as one mode each.
+TEST_CASE("WavePortOperator different modes with close propagation constants",
+          "[waveportoperator][Serial][Parallel]")
+{
+  const auto [epsilon_r, omega] =
+      GENERATE(table<double, double>({{10.0, 4.88}, {2.0, 3.16}}));
+  auto Guide = [](double, double y) { return (y < 0.4) ? 1 : 2; };
+  const json path = {{0.1, 0.05, 0.0}, {0.6, 0.7, 0.0}};
+  InhomogeneousGuide guide({{epsilon_r, 0.0}, {1.0, 0.0}}, {Guide, Guide},
+                           {.num_modes = 2, .first_mode = 3, .voltage_path = path});
+  auto &wp_op = guide.space_op->GetWavePortOp();
+  const auto S = SolveWavePortSParameters(guide.iodata, *guide.space_op, omega);
+  const auto kn = wp_op.GetWavePortKn(1, omega), other_kn = wp_op.GetWavePortKn(2, omega);
+  REQUIRE(std::abs(kn * kn - other_kn * other_kn) < 1.0e-3 * omega * omega);
+  const double T = std::exp(kn.imag() * 2.0 * guide.dz);
+  for (int i = 0; i < 4; i++)
+  {
+    for (int j = 0; j < 2; j++)
+    {
+      CAPTURE(epsilon_r, i, j, kn, other_kn, S);
+      const double magnitude = std::abs(S(i, j));
+      CHECK(std::min(magnitude, (i < 2) ? magnitude : std::abs(magnitude - T)) < 0.05 * T);
+    }
+  }
+}
+
+// The first two modes of a square guide with a dielectric of a high permittivity around an
+// air rod are degenerate. The elements, which are not square, split them, by a part of
+// their squared cutoff wavenumber, far above the squared wavenumber of air, also close to
+// cutoff.
+TEST_CASE("WavePortOperator degenerate modes split by the mesh close to cutoff",
+          "[waveportoperator][Serial][Parallel]")
+{
+  auto Guide = [](double x, double y)
+  { return (std::abs(x - 0.5) < 0.25 && std::abs(y - 0.5) < 0.25) ? 2 : 1; };
+  InhomogeneousGuide guide({{80.0, 0.0}, {1.0, 0.0}}, {Guide},
+                           {.num_modes = 2, .height = 1.0, .ny = 8, .order = 2});
+  auto &wp_op = guide.space_op->GetWavePortOp();
+  bool below = false, above = false;
+  for (double omega = 0.52; omega < 0.62; omega += 0.005)
+  {
+    const auto kn = wp_op.GetWavePortKn(1, omega);
+    (std::abs(kn.imag()) > std::abs(kn.real()) ? below : above) = true;
+    const auto groups = wp_op.GetPort(1).GetModeSolver().GetDegenerateGroups();
+    CAPTURE(omega, kn, groups);
+    CHECK((groups.empty() ? wp_op.GetPort(1).GetNDSpace().GetTrueVSize() == 0
+                          : groups.front() == std::vector<int>{0, 1}));
+  }
+  CHECK(below);
+  CHECK(above);
 }
 
 // In front of an obstacle in a shorted guide, the propagating modes return the power which

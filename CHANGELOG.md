@@ -100,7 +100,9 @@ See the [developer notes on schema versioning](https://awslabs.github.io/palace/
   - Several wave ports on one port face, each for another mode, for driven simulations with
     a uniform frequency sweep: active wave ports with the same `"Attributes"` and different
     values of `"Mode"`, which was an error. The port face absorbs all of these modes, also
-    those below cutoff, and each has its own excitation and S-parameters. SchemaVer 8-1-0
+    those below cutoff, and each has its own excitation and S-parameters. Degenerate
+    modes, such as TE11 of a circular waveguide, have the direction of the `"VoltagePath"`,
+    or else line up with the global axes if they have a mean electric field. SchemaVer 8-1-0
 
 #### Interface Changes
 

@@ -217,6 +217,40 @@ private:
     return port_E0t_orth ? *port_E0t_orth : *port_E0t;
   }
 
+  // The other active wave ports on the port face, in ascending order (for the first one
+  // only, not owned).
+  std::vector<WavePortData *> higher_ports;
+
+  // Give the degenerate modes of a shared port face a direction which does not depend on
+  // the mesh: replace the modes of each such group of the last solve by combinations of
+  // them, each without a reaction with those before it. First, the modes of wave ports with
+  // a voltage path become the combination with the strongest voltage along it, in ascending
+  // order. Then, the other ones, also those without a wave port, become that with the
+  // strongest mean field along the global axes x, y, and z, and last those which are left.
+  // TE and TM modes are not combined. For the first wave port on the port face. AlignGroup
+  // does this for one group, with the wave ports for its modes, or null for a mode without
+  // one.
+  void AlignDegenerateModes();
+  void AlignGroup(const std::vector<int> &group,
+                  const std::vector<WavePortData *> &group_ports);
+
+  // For a wave port with one of several degenerate modes, the global axis which gives the
+  // mode its sign (-1 for none), and whether its voltage path has no voltage for the mode
+  // beyond the error of the mesh, which cannot give it the sign.
+  int polarity_axis = -1;
+  bool weak_voltage = false;
+
+  // Warn once for the wave ports to whose modes nothing gives a direction or a sign.
+  bool warned_direction = false;
+  void WarnDirection(const std::vector<WavePortData *> &undefined_ports);
+
+  // The mean value of a tangential field on the port face along a global axis, or along
+  // port_S0t, which gives modes their sign by default, for the axis 3. The forms and the
+  // area of the port face are set up when they are needed, for the first wave port on it.
+  std::complex<double> GetMeanField(int axis, const GridFunction &E);
+  std::array<std::unique_ptr<mfem::LinearForm>, 4> mean_field_forms;
+  double port_area = 0.0;
+
   // Change the mode of the last solve to the outgoing one, if kn0 is the other root.
   void SetOutgoing();
 

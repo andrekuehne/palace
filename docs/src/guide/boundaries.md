@@ -718,9 +718,31 @@ for implementation details.
         `"Verbose"`), since all of their modes come from one solve.
       + They are available for driven simulations with a uniform frequency sweep, and not for
         adaptive frequency sweeps, circuit synthesis, or eigenmode simulations.
-      + Modes with the same propagation constant, such as the two TE11 modes of a circular
-        waveguide, are orthogonal to each other, but their directions are arbitrary: they can
-        differ between two port faces and between frequencies.
+      + Degenerate modes, which have the same propagation constant by symmetry, such as the
+        two TE11 modes of a circular waveguide, get a defined direction. A wave port with a
+        [`"VoltagePath"`](../config/reference.md#config-boundaries-waveport-voltagepath) has
+        the mode with the strongest voltage along its path. The other modes line up with the
+        global axes which lie in the port face: in the order of their `"Mode"`, also counting
+        modes without a wave port, the first one with the ``x`` axis, the next one with the
+        ``y`` axis, and then with the ``z`` axis, or with their projections on a tilted port
+        face. They point in the positive direction of their axis, unless the wave port has
+        `"PolarityAttributes"`. Each mode is orthogonal to those before it, and those with a
+        path come first, so one path is enough to turn a pair of modes. Different kinds of
+        modes which have the same propagation constant, such as TE11 and TM11 of a rectangular
+        waveguide, are not combined: a path selects the mode with the stronger voltage, and
+        without a path and a mean field, TE modes come first.
+      + Degenerate modes without a mean electric field along any axis, such as the two TE21
+        modes of a circular waveguide, need a `"VoltagePath"` for each of their wave ports,
+        along which the mode has a voltage: for TE21, take the path from the center to the
+        wall, since the voltage along a full diameter is zero. A path along which the modes
+        have no voltage is not used. *Palace* warns about degenerate modes to which neither a
+        path nor an axis gives a direction or a sign.
+      + The mesh splits degenerate modes a bit. They count as degenerate if their ``k_n^2``
+        differs by less than about 0.3% of the squared cutoff wavenumber, also if the
+        materials or the shape of the cross-section split them by that little. A coarse mesh
+        can split them further, mostly with elements of order 1, and higher modes more than
+        lower ones. They then keep the direction which the mesh gives them, also with a path
+        and without a warning, like the mode of a single wave port on a port face.
       + A mode below cutoff carries no power on its own, so the S-parameters from and to it
         can exceed one.
       + The modes below cutoff of a partly filled waveguide can include pairs of complex

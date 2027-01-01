@@ -8,6 +8,7 @@
 #include <memory>
 #include <tuple>
 #include <vector>
+#include <Eigen/Dense>
 #include <mfem.hpp>
 #include "linalg/eps.hpp"
 #include "linalg/ksp.hpp"
@@ -96,8 +97,11 @@ public:
   // starts from the same vector, so its result depends on omega and sigma only, not on the
   // solves before it. With last_mode_only, the caller uses the last requested mode alone,
   // so that a combination of it with a degenerate one before it, as from the reduced model,
-  // is not enough.
-  SolveResult Solve(std::complex<double> omega, double sigma, bool last_mode_only = false);
+  // is not enough. With all_degenerate, an exact solve also finds all modes beyond the
+  // last requested one which are degenerate with it up to the error of the mesh
+  // (GetDegenerateGroups).
+  SolveResult Solve(std::complex<double> omega, double sigma, bool last_mode_only = false,
+                    bool all_degenerate = false);
 
   // Collect exact real-frequency eigenvectors for a per-port reduced model. Reduced
   // evaluation remains disabled until EnableReducedModel is called, so adaptive offline
@@ -122,6 +126,34 @@ public:
   std::complex<double> GetEigenvalue(int i) const;
   void GetEigenvector(int i, ComplexVector &x) const;
   double GetError(int i, EigenvalueSolver::ErrorType type) const;
+
+  // Groups of at least two modes of the last exact solve which are degenerate up to the
+  // error of the mesh, in the order of the modes, but have different fields.
+  std::vector<std::vector<int>> GetDegenerateGroups() const;
+
+  // For the modes xᵢ = [eₜ; ẽₙ]ᵢ of such a group, the unconjugated reactions between them,
+  // up to a common factor, and the inner products of their tangential fields, eₜᵢᴴ Btt eₜⱼ.
+  // Two more products tell different kinds of modes in the group apart:
+  //  - slope is the product of GetSlopeProduct. The eigenvalues of slope to reaction are
+  //  the
+  //    derivatives of kₙ² with respect to ω².
+  //  - longitudinal is -(∇ₜẽₙᵢ)ᴴ Btt eₜⱼ over the squared cutoff wavenumber: it is zero for
+  //    TE modes, and the inner product for TM modes, in a homogeneous cross-section.
+  struct GroupProducts
+  {
+    Eigen::MatrixXcd reaction, inner, slope, longitudinal;
+    GroupProducts(Eigen::Index n)
+      : reaction(n, n), inner(n, n), slope(n, n), longitudinal(n, n)
+    {
+    }
+  };
+  GroupProducts GetProducts(const std::vector<int> &group) const;
+
+  // Replace the modes xᵢ of such a group by the combinations Σᵢ xᵢ Cᵢⱼ. The squared
+  // propagation constant of each is the mean of those of the modes, weighted with their
+  // shares in it, for these inner products of their tangential fields.
+  void CombineModes(const std::vector<int> &group, const Eigen::MatrixXcd &inner,
+                    const Eigen::MatrixXcd &C);
 
   // Propagation constant kn for mode i, recovered from the shift of the most recent Solve,
   // on the branch of mode_assembly::PropagationConstant (decaying below cutoff).
@@ -227,6 +259,9 @@ private:
   // Cached FE space sizes.
   int nd_size, h1_size;
 
+  // Bounds on με of the materials, for GetSquaredCutoff.
+  double mu_eps_min, mu_eps_max;
+
   // Initial space of every exact solve: ones on the unknowns of the tangential field which
   // are not essential.
   ComplexVector v0;
@@ -294,14 +329,30 @@ private:
   const ComplexOperator &GetB() const { return opB_omega ? *opB_omega : *opB; }
 
   // Solve the assembled eigenvalue problem for the requested modes.
-  void FindModes();
+  void FindModes(bool all_degenerate);
 
-  // Whether the eigenvalues of two modes are equal within the accuracy of the solve.
+  // Whether the eigenvalues of two modes are equal within the accuracy of the solve, or
+  // whether that of a mode and another one are within the error of the mesh.
   bool IsDegenerate(std::complex<double> l1, std::complex<double> l2) const;
+  bool IsNearlyDegenerate(const Mode &mode, std::complex<double> lambda) const;
 
-  // The unconjugated reaction of a mode with a vector x, up to a factor of the mode, given
-  // B x.
-  std::complex<double> GetReaction(const Mode &mode, const ComplexVector &Bx) const;
+  // The inner product eₜᵢᴴ Btt eₜⱼ of the tangential fields of two modes.
+  std::complex<double> GetInnerProduct(const ComplexVector &xi,
+                                       const ComplexVector &xj) const;
+
+  // The product of GetReaction with -∂A/∂ω² xⱼ for the matrix A of the eigenvalue problem
+  // in place of B xⱼ, without the frequency dependence of the materials.
+  std::complex<double> GetSlopeProduct(const ComplexVector &xi, std::complex<double> lambda,
+                                       const ComplexVector &xj) const;
+
+  // An estimate of the squared cutoff wavenumber of a mode, exact in a homogeneous
+  // cross-section.
+  double GetSquaredCutoff(const Mode &mode) const;
+
+  // The unconjugated reaction of a mode x for the eigenvalue lambda with a vector y, up to
+  // a factor of the mode, given B y.
+  std::complex<double> GetReaction(const ComplexVector &x, std::complex<double> lambda,
+                                   const ComplexVector &By) const;
 
   // Evaluate frequency-dependent Att and Ann from shared components, then build block A,
   // and block B when it depends on frequency (MPI collective on the FE-space

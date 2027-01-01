@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <tuple>
+#include <Eigen/Dense>
 #include <fmt/ranges.h>
 #include "fem/bilinearform.hpp"
 #include "fem/coefficient.hpp"
@@ -891,6 +893,136 @@ void CheckSharedFace(int idx_a, const config::WavePortData &a, int idx_b,
                        "synthesis, or eigenmode simulations!");
 }
 
+// The combinations x = Σᵢ xᵢ vᵢ of a group of degenerate modes xᵢ which are left for the
+// modes without a direction, with the coefficients v as vectors: at first all of them.
+class DegenerateModes
+{
+public:
+  // A combination of norm 1, of the modes of one kind, and the square of the value of the
+  // linear function for which it was chosen.
+  struct Choice
+  {
+    Eigen::VectorXcd v;
+    std::size_t kind;
+    double strength = 0.0;
+  };
+
+private:
+  // The reactions between the modes, and a basis for each kind of modes, orthonormal under
+  // the inner product of their tangential fields. The reaction gives no norm: below cutoff,
+  // those of TE and TM modes have opposite signs.
+  const Eigen::MatrixXcd &R;
+  std::vector<Eigen::MatrixXcd> V;
+
+public:
+  DegenerateModes(const ModeEigenSolver::GroupProducts &products) : R(products.reaction)
+  {
+    // The propagation constants of different modes can cross at a frequency, where any
+    // combination of them is a mode, but only there. The modes on both sides of it are
+    // those for which the derivatives of kₙ² differ. In a homogeneous cross-section, these
+    // are all equal, but TE and TM modes can be degenerate, such as TE01 and TM11 of a
+    // circular guide or TE11 and TM11 of a rectangular one. Their wave impedances differ,
+    // so that what is orthogonal to a combination of both depends on the frequency. Keep
+    // these kinds of modes apart, TE modes first. The tolerances are above the effect of
+    // coarse meshes of order 1 on modes which are degenerate by symmetry.
+    const auto n = R.rows();
+    const Eigen::ComplexEigenSolver<Eigen::MatrixXcd> slopes(
+        R.partialPivLu().solve(products.slope));
+    const Eigen::VectorXd slope =
+        slopes.eigenvalues().real() / slopes.eigenvalues().real().mean();
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::sort(order, {}, [&](int i) { return slope(i); });
+    for (Eigen::Index i = 0, j = 1; j <= n; j++)
+    {
+      if (j < n && slope(order[j]) - slope(order[j - 1]) <= 0.015)
+      {
+        continue;
+      }
+      Eigen::MatrixXcd Q = Eigen::MatrixXcd::Identity(n, n);
+      if (j - i < n)
+      {
+        Q = slopes.eigenvectors()(Eigen::placeholders::all,
+                                  std::vector<int>(order.begin() + i, order.begin() + j));
+      }
+      i = j;
+      const Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXcd> shares(
+          Q.adjoint() * products.longitudinal * Q, Q.adjoint() * products.inner * Q);
+      const auto &share = shares.eigenvalues();
+      for (Eigen::Index k = 0, l = 1; l <= share.size(); l++)
+      {
+        if (l == share.size() || share(l) - share(l - 1) > 0.1)
+        {
+          V.push_back(Q * shares.eigenvectors().middleCols(k, l - k));
+          k = l;
+        }
+      }
+    }
+    for (auto &Vk : V)
+    {
+      // Start the basis from the first modes xᵢ which are independent in this kind, so that
+      // modes which nothing combines stay as they are.
+      const Eigen::MatrixXcd A = Vk.adjoint() * products.inner;
+      const Eigen::ColPivHouseholderQR<Eigen::MatrixXcd> pivots(A);
+      const auto &perm = pivots.colsPermutation().indices();
+      std::vector<int> cols(perm.data(), perm.data() + Vk.cols());
+      std::ranges::sort(cols);
+      const Eigen::MatrixXcd A0 = A(Eigen::placeholders::all, cols);
+      Vk = (Vk * Eigen::MatrixXcd(A0.householderQr().householderQ())).eval();
+    }
+  }
+
+  // The combination with the largest magnitude of a linear function, given by its values
+  // for the modes xᵢ.
+  Choice GetStrongest(const Eigen::RowVectorXcd &f) const
+  {
+    Choice best{Eigen::VectorXcd::Zero(R.rows()), 0};
+    for (std::size_t kind = 0; kind < V.size(); kind++)
+    {
+      const Eigen::VectorXcd c = (f * V[kind]).adjoint();
+      if (c.squaredNorm() > best.strength)
+      {
+        best = {V[kind] * c.normalized(), kind, c.squaredNorm()};
+      }
+    }
+    return best;
+  }
+
+  // Any combination of the first kind of modes which is left, and whether it is the only
+  // one.
+  std::pair<Choice, bool> GetAny() const
+  {
+    const auto it = std::ranges::find_if(V, [](const auto &Vk) { return Vk.cols() > 0; });
+    return {{it->col(0), static_cast<std::size_t>(it - V.begin())}, it->cols() == 1};
+  }
+
+  // Keep only the combinations which have no reaction with a choice v. For its own kind,
+  // these are V b with qᴴb = 0: a reflection takes q to a multiple of the unit vector eₖ,
+  // for the largest qₖ, and the other ones to a basis for these b.
+  void Remove(const Choice &choice)
+  {
+    const Eigen::RowVectorXcd vR = choice.v.transpose() * R;
+    for (std::size_t kind = 0; kind < V.size(); kind++)
+    {
+      auto &Vk = V[kind];
+      if (kind != choice.kind)
+      {
+        Vk -= choice.v * (vR * Vk / (vR * choice.v).value()).eval();
+        continue;
+      }
+      const Eigen::VectorXcd q = (vR * Vk).adjoint().normalized();
+      Eigen::Index k;
+      q.cwiseAbs().maxCoeff(&k);
+      Eigen::VectorXcd w = q;
+      w(k) += q(k) / std::abs(q(k));
+      Vk -= (Vk * w).eval() * (2.0 / w.squaredNorm() * w.adjoint());
+      const auto last = Vk.cols() - 1;
+      Vk.middleCols(k, last - k) = Vk.rightCols(last - k).eval();
+      Vk.conservativeResize(Eigen::NoChange, last);
+    }
+  }
+};
+
 // Restricted modal n×H coefficient, with or without the ∇ₜEₙ gradient term.
 template <ValueType Type>
 std::unique_ptr<mfem::VectorCoefficient>
@@ -1189,6 +1321,7 @@ WavePortData::WavePortData(const config::WavePortData &data, WavePortData &lower
     port_root(lower_port.port_root), port_S0t(lower_port.port_S0t)
 {
   lower_ports.push_back(&lower_port);
+  FirstPort().higher_ports.push_back(this);
   port_E0t = std::make_unique<GridFunction>(*port_nd_fespace, true);
   port_E0n = std::make_unique<GridFunction>(*port_h1_fespace, true);
   port_E0t_orth = std::make_unique<GridFunction>(*port_nd_fespace, true);
@@ -1351,13 +1484,18 @@ void WavePortData::Initialize(double omega)
     if (IsFirstOnFace())
     {
       const auto result =
-          mode_solver->Solve(omega, sigma, /*last_mode_only=*/!IsOnSharedFace());
+          mode_solver->Solve(omega, sigma, /*last_mode_only=*/!IsOnSharedFace(),
+                             /*all_degenerate=*/IsOnSharedFace());
       num_converged = result.num_converged;
       UpdateFailure();
     }
     else
     {
       failure = first.failure;
+    }
+    if (IsFirstOnFace() && IsOnSharedFace())
+    {
+      AlignDegenerateModes();
     }
     if (has_solver)
     {
@@ -1458,7 +1596,11 @@ void WavePortData::Initialize(double omega)
     // + wave port simulations. PolarityAttributes provides a lightweight alternative when
     // only polarity is needed.
     int sign = 0;
-    if (has_voltage_coords)
+    if (polarity_axis >= 0)
+    {
+      sign = (first.GetMeanField(polarity_axis, *port_E0t).real() < 0.0) ? -1 : 1;
+    }
+    else if (has_voltage_coords && !weak_voltage)
     {
       auto V_exc = GetExcitationVoltage();
       sign = (V_exc.real() < 0.0) ? -1 : (V_exc.real() > 0.0 ? +1 : 0);
@@ -1522,6 +1664,224 @@ void WavePortData::Initialize(double omega)
       port_ur.reset();
     }
   }
+}
+
+std::complex<double> WavePortData::GetMeanField(int axis, const GridFunction &E)
+{
+  if (!mean_field_forms[axis])
+  {
+    if (port_area == 0.0)
+    {
+      const auto &port_submesh = static_cast<const mfem::ParSubMesh &>(port_mesh->Get());
+      port_area = mesh::GetSurfaceArea(*port_submesh.GetParent(), attr_marker);
+    }
+    mfem::Vector direction(3);
+    direction = 0.0;
+    if (axis < 3)
+    {
+      direction(axis) = 1.0;
+    }
+    mfem::VectorConstantCoefficient axis_coeff(direction);
+    mfem::VectorGridFunctionCoefficient sign_coeff(&port_S0t->Real());
+    mfem::VectorCoefficient &coeff =
+        (axis < 3) ? static_cast<mfem::VectorCoefficient &>(axis_coeff) : sign_coeff;
+    auto &form = mean_field_forms[axis];
+    form = std::make_unique<mfem::LinearForm>(&port_nd_fespace->Get());
+    form->AddDomainIntegrator(new VectorFEDomainLFIntegrator(coeff));
+    form->UseFastAssembly(false);
+    form->UseDevice(false);
+    form->Assemble();
+    *form *= 1.0 / port_area;
+    form->UseDevice(true);
+  }
+  std::complex<double> mean = {*mean_field_forms[axis] * E.Real(),
+                               *mean_field_forms[axis] * E.Imag()};
+  Mpi::GlobalSum(1, &mean, port_nd_fespace->GetComm());
+  return mean;
+}
+
+void WavePortData::AlignDegenerateModes()
+{
+  // The modes are only known on the processes of port_comm.
+  std::vector<std::vector<int>> groups;
+  if (port_comm != MPI_COMM_NULL)
+  {
+    groups = mode_solver->GetDegenerateGroups();
+  }
+  int num_groups = static_cast<int>(groups.size());
+  Mpi::Broadcast(1, &num_groups, port_root, port_mesh->GetComm());
+  groups.resize(num_groups);
+  std::vector<WavePortData *> face_ports(1, this);
+  face_ports.insert(face_ports.end(), higher_ports.begin(), higher_ports.end());
+  for (auto *port : face_ports)
+  {
+    port->polarity_axis = -1;
+    port->weak_voltage = false;
+  }
+  for (auto &group : groups)
+  {
+    int n = static_cast<int>(group.size());
+    Mpi::Broadcast(1, &n, port_root, port_mesh->GetComm());
+    group.resize(n);
+    Mpi::Broadcast(n, group.data(), port_root, port_mesh->GetComm());
+    std::vector<WavePortData *> group_ports(n, nullptr);
+    for (auto *port : face_ports)
+    {
+      const auto it = std::ranges::find(group, port->mode_idx - 1);
+      if (it != group.end())
+      {
+        group_ports[it - group.begin()] = port;
+      }
+    }
+    if (std::ranges::any_of(group_ports, [](const auto *port) { return port != nullptr; }))
+    {
+      AlignGroup(group, group_ports);
+    }
+  }
+}
+
+void WavePortData::AlignGroup(const std::vector<int> &group,
+                              const std::vector<WavePortData *> &group_ports)
+{
+  // The mean values of the tangential field of each mode along the global axes and for the
+  // sign convention, in the first rows of F, and along the voltage paths, in the others.
+  // For a port face which is tilted, the axes stand for their projections on it, without an
+  // axis at less than about 40 degrees to its normal: a limit of 45 degrees would leave the
+  // choice between two axes to roundoff for a tilt by that angle.
+  const auto n = static_cast<Eigen::Index>(group.size());
+  Eigen::MatrixXcd F = Eigen::MatrixXcd::Zero(4 + n, n);
+  double square = 0.0;  // ∫ |Eₜ|² dS, the sum for all modes
+  mfem::Vector zero(3);
+  zero = 0.0;
+  mfem::VectorConstantCoefficient zero_coeff(zero);
+  for (Eigen::Index i = 0; i < n; i++)
+  {
+    if (port_comm != MPI_COMM_NULL)
+    {
+      mode_solver->GetEigenvector(group[i], e0);
+    }
+    DistributeModeField(e0, port_nd_fespace->GetTrueVSize(),
+                        port_h1_fespace->GetTrueVSize(), *port_E, *port_E0n);
+    for (int d = 0; d < 4; d++)
+    {
+      if (d == 3 || port_normal(d) * port_normal(d) < 0.6)
+      {
+        F(d, i) = GetMeanField(d, *port_E);
+      }
+    }
+    for (Eigen::Index j = 0; j < n; j++)
+    {
+      if (group_ports[j] && group_ports[j]->has_voltage_coords)
+      {
+        const auto &integrator = *group_ports[j]->voltage_integrator;
+        F(4 + j, i) = integrator.Integrate(*port_E) / integrator.GetPathLength();
+      }
+    }
+    square += std::pow(port_E->Real().ComputeL2Error(zero_coeff), 2) +
+              std::pow(port_E->Imag().ComputeL2Error(zero_coeff), 2);
+  }
+  ModeEigenSolver::GroupProducts products(n);
+  if (port_comm != MPI_COMM_NULL)
+  {
+    products = mode_solver->GetProducts(group);
+  }
+  for (auto *A :
+       {&products.reaction, &products.inner, &products.slope, &products.longitudinal})
+  {
+    Mpi::Broadcast(static_cast<int>(n * n), A->data(), port_root, port_mesh->GetComm());
+  }
+
+  // Scale the mean values to the root mean square of the field of a mode of norm 1. The
+  // square of the strongest mean value is then up to 1 along an axis, 0.84 for the TE11
+  // modes of a circular guide, and zero up to the error of the mesh for modes without a
+  // direction.
+  F *= std::sqrt(products.inner.diagonal().real().sum() * port_area / square);
+  constexpr double weak = 1.0e-3;
+  DegenerateModes modes(products);
+  std::array<double, 3> all_modes;
+  for (int d = 0; d < 3; d++)
+  {
+    all_modes[d] = modes.GetStrongest(F.row(d)).strength;
+  }
+  Eigen::MatrixXcd C = Eigen::MatrixXcd::Zero(n, n);
+  for (Eigen::Index j = 0; j < n; j++)
+  {
+    if (group_ports[j] && group_ports[j]->has_voltage_coords)
+    {
+      const auto choice = modes.GetStrongest(F.row(4 + j));
+      group_ports[j]->weak_voltage = (choice.strength < weak);
+      if (choice.strength >= weak)
+      {
+        C.col(j) = choice.v;
+        modes.Remove(choice);
+      }
+    }
+  }
+  bool arbitrary = false;
+  std::vector<WavePortData *> undefined_ports;
+  for (Eigen::Index j = 0; j < n; j++)
+  {
+    auto *port = group_ports[j];
+    if (port && port->has_voltage_coords && !port->weak_voltage)
+    {
+      continue;
+    }
+    // Take the next axis along which the remaining modes have a mean field, and a good part
+    // of that of all modes. A mode left over as the only one of its kind has its direction
+    // from the others, and an axis gives it the sign, or else the sign convention. For a
+    // pair turned by a path, the part is sin² of its angle to the axis: the limit is none
+    // of a natural angle, such as 0.1 for the slope 1/3, where the mesh would decide.
+    int axis = -1;
+    auto [choice, only] = modes.GetAny();
+    for (int d = 0; d < 3 && axis < 0; d++)
+    {
+      const auto along_axis = modes.GetStrongest(F.row(d));
+      if (along_axis.strength > std::max(weak, 0.112 * all_modes[d]))
+      {
+        choice = along_axis;
+        axis = d;
+      }
+    }
+    C.col(j) = choice.v;
+    modes.Remove(choice);
+    arbitrary = arbitrary || (axis < 0 && !only);
+    if (port)
+    {
+      const bool has_polarity = (port->polarity_attributes[0] != 0);
+      port->polarity_axis = has_polarity ? -1 : axis;
+      if (axis < 0 &&
+          (arbitrary || (!has_polarity && std::norm((F.row(3) * choice.v).value()) < weak)))
+      {
+        undefined_ports.push_back(port);
+      }
+    }
+  }
+  WarnDirection(undefined_ports);
+  if (port_comm != MPI_COMM_NULL)
+  {
+    mode_solver->CombineModes(group, products.inner, C);
+  }
+}
+
+void WavePortData::WarnDirection(const std::vector<WavePortData *> &undefined_ports)
+{
+  std::vector<int> mode_idxs;
+  bool warned = true;
+  for (auto *port : undefined_ports)
+  {
+    mode_idxs.push_back(port->mode_idx);
+    warned = warned && port->warned_direction;
+    port->warned_direction = true;
+  }
+  if (warned)
+  {
+    return;
+  }
+  Mpi::Warning("The direction or sign of the degenerate modes {} of the wave ports with "
+               "attributes {} depends on the mesh, since they have no mean electric field "
+               "along a global axis. Give each of these wave ports a \"VoltagePath\" along "
+               "which its mode has a voltage!\n",
+               fmt::join(mode_idxs, ", "), fmt::join(attr_list, ", "));
 }
 
 void WavePortData::SetOutgoing()
